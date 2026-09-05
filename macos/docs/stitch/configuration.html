@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>HushWire - 配置</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline": "#727786",
+            "on-tertiary-fixed-variant": "#653e00",
+            "on-surface-variant": "#424655",
+            "tertiary": "#825100",
+            "on-error-container": "#93000a",
+            "surface-container": "#edeeef",
+            "secondary-container": "#7ff3e1",
+            "on-primary": "#ffffff",
+            "on-primary-fixed": "#001945",
+            "surface-tint": "#0058cb",
+            "on-secondary-container": "#006f64",
+            "surface-container-high": "#e7e8e9",
+            "on-secondary-fixed": "#00201c",
+            "on-tertiary-container": "#fffbff",
+            "surface": "#f8f9fa",
+            "secondary-fixed-dim": "#63d9c8",
+            "outline-variant": "#c2c6d7",
+            "on-background": "#191c1d",
+            "primary": "#0056c6",
+            "inverse-surface": "#2e3132",
+            "surface-variant": "#e1e3e4",
+            "surface-container-highest": "#e1e3e4",
+            "on-error": "#ffffff",
+            "inverse-on-surface": "#f0f1f2",
+            "error-container": "#ffdad6",
+            "surface-bright": "#f8f9fa",
+            "tertiary-container": "#a36700",
+            "secondary-fixed": "#82f6e4",
+            "inverse-primary": "#b0c6ff",
+            "primary-fixed-dim": "#b0c6ff",
+            "on-tertiary": "#ffffff",
+            "on-primary-container": "#fefcff",
+            "surface-dim": "#d9dadb",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-low": "#f3f4f5",
+            "background": "#f8f9fa",
+            "secondary": "#006b5f",
+            "on-secondary": "#ffffff",
+            "on-surface": "#191c1d",
+            "primary-fixed": "#d9e2ff",
+            "primary-container": "#106df4",
+            "on-primary-fixed-variant": "#00429b",
+            "tertiary-fixed-dim": "#ffb95f",
+            "tertiary-fixed": "#ffddb8",
+            "on-secondary-fixed-variant": "#005047",
+            "on-tertiary-fixed": "#2a1700",
+            "error": "#ba1a1a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "stack_gap": "16px",
+            "container_padding": "32px",
+            "window_height": "780px",
+            "sidebar_width": "195px",
+            "element_gap": "8px",
+            "window_width": "1020px"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter", "sans-serif"],
+            "section-header": ["Inter", "sans-serif"],
+            "page-title": ["Inter", "sans-serif"],
+            "mono-data": ["JetBrains Mono", "monospace"],
+            "label-caps": ["Inter", "sans-serif"],
+            "body-md": ["Inter", "sans-serif"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "section-header": ["16px", { "lineHeight": "22px", "fontWeight": "600" }],
+            "page-title": ["26px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-data": ["12px", { "lineHeight": "18px", "fontWeight": "450" }],
+            "label-caps": ["11px", { "lineHeight": "14px", "letterSpacing": "0.03em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }]
+          }
+        },
+      },
+    }
+  </script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&amp;family=JetBrains+Mono:wght@450&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<style>
+    /* Native macOS inspired segmented control */
+    .segmented-control {
+      background-color: rgba(118, 118, 128, 0.12);
+      border-radius: 8px;
+      padding: 2px;
+    }
+    .segmented-control input[type="radio"] {
+      display: none;
+    }
+    .segmented-control label {
+      border-radius: 6px;
+      padding: 4px 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      font-size: 13px;
+      font-weight: 400;
+      color: #191c1d;
+    }
+    .segmented-control input[type="radio"]:checked + label {
+      background-color: #ffffff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.06);
+      font-weight: 600;
+    }
+
+    /* Input fields */
+    .mac-input {
+      border: 1px solid rgba(0, 0, 0, 0.1);
+      border-radius: 6px;
+      background-color: #ffffff;
+      box-shadow: inset 0 1px 2px rgba(0,0,0,0.02);
+      padding: 6px 10px;
+      font-size: 13px;
+      color: #191c1d;
+      transition: all 0.2s;
+    }
+    .mac-input:focus {
+      outline: none;
+      border-color: #0056c6;
+      box-shadow: 0 0 0 3px rgba(0, 86, 198, 0.2);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface h-screen w-screen overflow-hidden flex font-body-md text-body-md select-none">
+<!-- SideNavBar -->
+<aside class="w-sidebar_width h-full flex flex-col border-r border-black/10 bg-surface-container-low/80 backdrop-blur-xl shrink-0 z-20">
+<div class="px-5 pt-8 pb-4">
+<div class="flex items-center gap-2">
+<div class="w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center text-primary">
+<span class="material-symbols-outlined" data-icon="security" style="font-variation-settings: 'FILL' 1;">security</span>
+</div>
+<div>
+<h1 class="font-page-title text-[16px] font-bold tracking-tight text-on-surface">HushWire</h1>
+<p class="font-label-caps text-label-caps text-on-surface-variant/70">开发版 V1.2.0</p>
+</div>
+</div>
+</div>
+<nav class="flex-1 px-3 py-2 space-y-1">
+<a class="flex items-center gap-element_gap px-3 py-2 text-on-surface-variant hover:bg-on-surface-variant/10 rounded-lg transition-colors cursor-default active:opacity-80" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="vibration">vibration</span>
+<span>连接</span>
+</a>
+<a class="flex items-center gap-element_gap px-3 py-2 bg-primary/15 text-primary rounded-lg transition-colors cursor-default active:opacity-80" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings_ethernet">settings_ethernet</span>
+<span>配置</span>
+</a>
+<a class="flex items-center gap-element_gap px-3 py-2 text-on-surface-variant hover:bg-on-surface-variant/10 rounded-lg transition-colors cursor-default active:opacity-80" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="analytics">analytics</span>
+<span>诊断</span>
+</a>
+</nav>
+<div class="px-3 pb-5">
+<div class="flex items-center gap-2 px-3 py-2 text-on-surface-variant text-body-sm">
+<div class="w-2 h-2 rounded-full bg-outline"></div>
+<span>未连接</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Area -->
+<main class="flex-1 flex flex-col h-full bg-surface overflow-hidden relative z-10">
+<!-- TopAppBar -->
+<header class="flex justify-end items-center h-16 px-container_padding bg-surface/50 backdrop-blur-md shrink-0 border-b border-transparent">
+<button class="font-label-caps text-label-caps text-primary hover:bg-surface-container-highest px-3 py-1.5 rounded-md transition-colors active:opacity-70">
+        导入配置…
+      </button>
+</header>
+<!-- Canvas -->
+<div class="flex-1 overflow-y-auto px-container_padding pb-container_padding">
+<div class="max-w-[700px]">
+<h2 class="font-page-title text-page-title text-on-surface mb-6">配置</h2>
+<!-- Routing Card -->
+<section class="bg-surface-container-lowest rounded-[12px] border border-black/10 p-6 mb-stack_gap shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+<h3 class="font-section-header text-section-header text-on-surface mb-4">流量范围</h3>
+<div class="mb-2">
+<div class="segmented-control inline-flex">
+<input checked="" id="route-specific" name="routing" type="radio"/>
+<label for="route-specific">指定主机</label>
+<input id="route-custom" name="routing" type="radio"/>
+<label for="route-custom">自定义分流</label>
+<input id="route-default" name="routing" type="radio"/>
+<label for="route-default">默认走隧道</label>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">仅转发指定列表中的流量至隧道</p>
+</section>
+<!-- DNS Section -->
+<section class="bg-surface-container-lowest rounded-[12px] border border-black/10 p-6 mb-stack_gap shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+<label class="block font-section-header text-section-header text-on-surface mb-3">DNS 设置</label>
+<input class="mac-input w-full max-w-md mb-2" placeholder="例如: 1.1.1.1, 8.8.8.8" type="text"/>
+<p class="font-body-sm text-body-sm text-on-surface-variant">自定义 DNS 服务器 (可选)</p>
+</section>
+<!-- Interface/Server Card -->
+<section class="bg-surface-container-lowest rounded-[12px] border border-black/10 p-6 mb-stack_gap shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+<h3 class="font-section-header text-section-header text-on-surface mb-4">接口与服务器</h3>
+<div class="space-y-3">
+<div class="flex items-center justify-between border-b border-surface-container pb-3">
+<span class="text-on-surface-variant">服务器</span>
+<span class="font-mono-data text-mono-data text-on-surface bg-surface-container-low px-2 py-1 rounded">vpn.example.com:27783</span>
+</div>
+<div class="flex items-center justify-between pt-1">
+<span class="text-on-surface-variant">接口</span>
+<span class="font-mono-data text-mono-data text-on-surface bg-surface-container-low px-2 py-1 rounded">HushWire0 (tun)</span>
+</div>
+</div>
+</section>
+<!-- Route Cards Grid -->
+<div class="grid grid-cols-2 gap-stack_gap mb-8">
+<section class="bg-surface-container-lowest rounded-[12px] border border-black/10 p-5 shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+<div class="flex items-center gap-2 mb-3">
+<span class="material-symbols-outlined text-[18px] text-secondary" data-icon="lock">lock</span>
+<h3 class="font-section-header text-[14px] font-semibold text-on-surface">经过隧道</h3>
+</div>
+<div class="font-mono-data text-mono-data text-on-surface-variant bg-surface-container-low p-2 rounded border border-black/5">
+              10.77.60.1/32
+            </div>
+</section>
+<section class="bg-surface-container-lowest rounded-[12px] border border-black/10 p-5 shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+<div class="flex items-center gap-2 mb-3">
+<span class="material-symbols-outlined text-[18px] text-outline" data-icon="public">public</span>
+<h3 class="font-section-header text-[14px] font-semibold text-on-surface">保持直连</h3>
+</div>
+<div class="font-mono-data text-mono-data text-outline/50 bg-surface-container-low p-2 rounded border border-black/5 italic">
+              无
+            </div>
+</section>
+</div>
+<!-- Footer -->
+<div class="flex items-center justify-between mt-auto pt-4 border-t border-black/5">
+<div class="flex items-center gap-2 text-on-surface-variant">
+<span class="material-symbols-outlined text-[16px]" data-icon="info">info</span>
+<span class="font-body-sm text-body-sm">所有流量均遵循 macOS 系统安全策略。</span>
+</div>
+<button class="bg-[#2878FF] hover:bg-[#1a65e6] text-white font-body-md text-[13px] px-6 py-2 rounded-lg transition-colors shadow-sm active:scale-95">
+            保存 VPN 配置
+          </button>
+</div>
+</div>
+</div>
+</main>
+</body></html>

@@ -1,311 +1,681 @@
+import AppKit
 import NetworkExtension
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum MacClientPage: String, CaseIterable, Identifiable {
+  case connection = "连接"
+  case configuration = "配置"
+  case diagnostics = "诊断"
+
+  var id: String { rawValue }
+  var symbol: String {
+    switch self {
+    case .connection: "shield.lefthalf.filled"
+    case .configuration: "slider.horizontal.3"
+    case .diagnostics: "waveform.path.ecg"
+    }
+  }
+}
+
 struct SystemExtensionContentView: View {
   @ObservedObject var controller: SystemExtensionController
+  @State var selectedPage: MacClientPage = .connection
   @State private var isImportingConfiguration = false
   @State private var isConfirmingFullTunnelConnection = false
-  @State private var isShowingAllRoutes = false
-  @State private var isShowingAllDirectRoutes = false
+  @State private var copiedReport = false
+  @State private var isShowingIncludedRoutes = true
+  @State private var isShowingDirectRoutes = true
 
   var body: some View {
-    ScrollView(.vertical) {
-      VStack(alignment: .leading, spacing: 16) {
-        HStack(spacing: 12) {
-          Image(systemName: "network.badge.shield.half.filled")
-            .font(.system(size: 30))
-            .foregroundStyle(.blue)
-          VStack(alignment: .leading, spacing: 2) {
-            Text("HushWire System Extension")
-              .font(.title2.weight(.semibold))
-            Text("开发预览 · 自定义分流阶段")
-              .foregroundStyle(.secondary)
+    HStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 8) {
+          if let icon = NSImage(named: "AppIcon") {
+            Image(nsImage: icon)
+              .resizable().interpolation(.high)
+              .frame(width: 32, height: 32)
+              .accessibilityHidden(true)
           }
-          Spacer()
-          if controller.isBusy {
-            ProgressView()
-              .controlSize(.small)
+          VStack(alignment: .leading, spacing: 5) {
+            Text("HushWire").font(.custom("Inter-Regular", size: 18).weight(.semibold)).fixedSize()
+            Text(appVersion).font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
           }
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 32)
+        .padding(.bottom, 30)
 
-        GroupBox("系统状态") {
-          Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-            GridRow {
-              Text("System Extension").foregroundStyle(.secondary)
-              Text(controller.installationState.title)
-            }
-            GridRow {
-              Text("VPN 状态").foregroundStyle(.secondary)
-              Text(controller.vpnStatusTitle)
-            }
-            GridRow {
-              Text("扩展标识").foregroundStyle(.secondary)
-              Text(SystemExtensionConstants.extensionBundleIdentifier)
-                .font(.system(.body, design: .monospaced))
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.top, 3)
-        }
-
-        GroupBox("网络策略") {
-          VStack(alignment: .leading, spacing: 10) {
-            Picker(
-              "路由模式",
-              selection: Binding(
-                get: { controller.selectedRoutePolicy },
-                set: { controller.selectRoutePolicy($0) }
-              )
-            ) {
-              ForEach(HushWireRoutePolicy.allCases) { policy in
-                Text(policy.title).tag(policy)
+        VStack(spacing: 4) {
+          ForEach(MacClientPage.allCases) { page in
+            Button {
+              selectedPage = page
+            } label: {
+              HStack(spacing: 8) {
+                Image(systemName: page.symbol).font(.system(size: 18)).frame(width: 24)
+                Text(page.rawValue).font(MacClientStyle.label)
               }
-            }
-            .pickerStyle(.segmented)
-            .disabled(!controller.canEditNetworkPolicy)
-
-            Text(controller.selectedRoutePolicy.detail)
-              .font(.caption)
-              .foregroundStyle(.secondary)
-
-            LabeledContent("DNS 服务器") {
-              TextField("留空则保持系统 DNS；例如 1.1.1.1, 1.0.0.1", text: $controller.dnsServersText)
-                .textFieldStyle(.roundedBorder)
-                .disabled(
-                  !controller.canEditNetworkPolicy || !controller.canConfigureDNS
-                )
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.top, 3)
-        }
-
-        GroupBox("隧道配置（不显示密钥）") {
-          if let summary = controller.configurationSummary {
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-              GridRow {
-                Text("模式").foregroundStyle(.secondary)
-                Text(summary.routePolicy.title)
-              }
-              GridRow {
-                Text("接口").foregroundStyle(.secondary)
-                Text(summary.interface).font(.system(.body, design: .monospaced))
-              }
-              GridRow {
-                Text("传输 / MTU").foregroundStyle(.secondary)
-                Text("\(summary.transport) / \(summary.mtu)")
-              }
-              GridRow {
-                Text("Peer / Endpoint").foregroundStyle(.secondary)
-                Text("\(summary.peerCount) / \(summary.endpointDescription)")
-                  .font(.system(.body, design: .monospaced))
-                  .lineLimit(2)
-                  .truncationMode(.middle)
-                  .textSelection(.enabled)
-              }
-              GridRow {
-                Text("允许路由").foregroundStyle(.secondary)
-                Text(summary.routeDescription)
-                  .font(.system(.body, design: .monospaced))
-                  .lineLimit(3)
-                  .truncationMode(.middle)
-                  .textSelection(.enabled)
-              }
-              GridRow {
-                Text("直连例外").foregroundStyle(.secondary)
-                Text(summary.directRouteDescription)
-                  .font(.system(.body, design: .monospaced))
-                  .lineLimit(3)
-                  .truncationMode(.middle)
-                  .textSelection(.enabled)
-              }
-              GridRow {
-                Text("DNS").foregroundStyle(.secondary)
-                Text(summary.dnsDescription)
-                  .font(.system(.body, design: .monospaced))
-              }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if summary.routes.count > 6 {
-              DisclosureGroup(
-                "查看全部 \(summary.routes.count) 条路由",
-                isExpanded: $isShowingAllRoutes
-              ) {
-                ScrollView([.horizontal, .vertical]) {
-                  Text(summary.routes.joined(separator: "\n"))
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 4)
-                }
-                .frame(maxHeight: 180)
-              }
-              .font(.caption)
-              .padding(.top, 8)
-            }
-            if summary.directRoutes.count > 6 {
-              DisclosureGroup(
-                "查看全部 \(summary.directRoutes.count) 条直连例外",
-                isExpanded: $isShowingAllDirectRoutes
-              ) {
-                ScrollView([.horizontal, .vertical]) {
-                  Text(summary.directRoutes.joined(separator: "\n"))
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 4)
-                }
-                .frame(maxHeight: 180)
-              }
-              .font(.caption)
-              .padding(.top, 8)
-            }
-          } else {
-            Text("尚未导入与当前网络策略匹配的配置；本地监听端口必须为 0。")
-              .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity, alignment: .leading)
-          }
-        }
-
-        if controller.vpnStatus == .connected || !controller.peerStatuses.isEmpty {
-          GroupBox("实时会话") {
-            VStack(alignment: .leading, spacing: 8) {
-              if !controller.lastHandshake.isEmpty {
-                LabeledContent("最近握手", value: controller.lastHandshake)
-              }
-              if controller.peerStatuses.isEmpty {
-                Text("等待握手或认证流量…")
-                  .foregroundStyle(.secondary)
-              } else {
-                ForEach(controller.peerStatuses) { peer in
-                  Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                    GridRow {
-                      Text(peer.name).fontWeight(.medium)
-                      Text(peer.endpoint ?? "endpoint 未确认")
-                        .font(.system(.body, design: .monospaced))
-                    }
-                    GridRow {
-                      Text(peer.healthDescription)
-                        .foregroundStyle(peer.isStale ? .orange : .secondary)
-                      Text(peer.trafficDescription).foregroundStyle(.secondary)
-                    }
-                  }
-                }
-              }
+              .frame(height: 40)
+              .padding(.horizontal, 12)
+              .foregroundStyle(
+                selectedPage == page ? MacClientStyle.accent : MacClientStyle.secondary
+              )
+              .background(
+                selectedPage == page ? MacClientStyle.accent.opacity(0.12) : .clear,
+                in: RoundedRectangle(cornerRadius: 8)
+              )
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedPage == page ? .isSelected : [])
           }
         }
-
-        HStack(spacing: 10) {
-          Button("激活扩展") {
-            controller.requestSystemExtensionActivation()
-          }
-          .disabled(controller.isBusy)
-
-          Button("导入 TOML…") {
-            isImportingConfiguration = true
-          }
-          .disabled(controller.isBusy)
-
-          Button("保存 VPN 配置") {
-            controller.saveVPNConfiguration()
-          }
-          .disabled(controller.isBusy || controller.configurationSummary == nil)
-
-          Spacer()
-
-          Button(connectButtonTitle) {
-            if controller.isFullTunnelSelected {
-              isConfirmingFullTunnelConnection = true
-            } else {
-              controller.startTunnel()
-            }
-          }
-          .buttonStyle(.borderedProminent)
-          .disabled(
-            controller.isBusy
-              || controller.configurationSummary == nil
-              || controller.vpnStatus == .connecting
-              || controller.vpnStatus == .connected
-          )
-
-          Button("断开") {
-            controller.stopTunnel()
-          }
-          .disabled(
-            controller.vpnStatus == .invalid || controller.vpnStatus == .disconnected
-          )
+        .padding(.horizontal, 12)
+        Spacer()
+        Divider()
+        HStack(spacing: 8) {
+          Circle().fill(statusColor).frame(width: 8, height: 8)
+            .accessibilityHidden(true)
+          Text(statusTitle).font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
         }
-
-        GroupBox("活动记录") {
-          Text(controller.activity)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
-            .padding(.top, 3)
-        }
-
-        Label(
-          safetyBoundaryText,
-          systemImage: "checkmark.shield"
-        )
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        .padding(.horizontal, 24).padding(.vertical, 16)
       }
-      .frame(maxWidth: .infinity, alignment: .topLeading)
-      .padding(22)
+      .frame(width: 195)
+      .frame(maxHeight: .infinity)
+      .background(MacClientStyle.sidebar.ignoresSafeArea())
+      Rectangle().fill(.primary.opacity(0.1)).frame(width: 1)
+      VStack(spacing: 0) {
+        if selectedPage == .configuration {
+          HStack {
+            Text("配置").font(.custom("Inter-Regular", size: 20).weight(.semibold))
+            Spacer()
+            importButton
+          }
+          .padding(.horizontal, 32)
+          .frame(height: 64)
+        }
+        ScrollView {
+          VStack(alignment: .leading, spacing: 16) {
+            if selectedPage != .configuration { pageHeading }
+            switch selectedPage {
+            case .connection: connectionPage
+            case .configuration: configurationPage
+            case .diagnostics: diagnosticsPage
+            }
+          }
+          .frame(maxWidth: selectedPage == .configuration ? 600 : 832, alignment: .leading)
+          .padding(.horizontal, 32)
+          .padding(.top, selectedPage == .configuration ? 24 : 32)
+          .padding(.bottom, 32)
+          .frame(
+            maxWidth: .infinity, alignment: selectedPage == .configuration ? .top : .topLeading)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(MacClientStyle.canvas.ignoresSafeArea())
     }
-    .scrollBounceBehavior(.basedOnSize)
+    .ignoresSafeArea(.container, edges: .top)
+    .font(MacClientStyle.body)
+    .foregroundStyle(MacClientStyle.primary)
+    .buttonStyle(MacClientButtonStyle())
+    .tint(MacClientStyle.accent)
     .fileImporter(
       isPresented: $isImportingConfiguration,
       allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText],
       allowsMultipleSelection: false
     ) { result in
-      switch result {
-      case .success(let urls):
-        if let url = urls.first {
-          controller.importConfiguration(from: url)
-        }
-      case .failure(let error):
-        // A cancelled picker needs no status mutation; genuine picker errors
-        // are surfaced through the system dialog.
-        _ = error
+      if case .success(let urls) = result, let url = urls.first {
+        controller.importConfiguration(from: url)
       }
     }
-    .alert("确认启用 IPv4 默认隧道？", isPresented: $isConfirmingFullTunnelConnection) {
+    .alert("连接 IPv4 全局隧道？", isPresented: $isConfirmingFullTunnelConnection) {
       Button("取消", role: .cancel) {}
-      Button("连接并接管 IPv4 流量", role: .destructive) {
-        controller.startTunnel()
-      }
+      Button("确认并连接") { controller.startTunnel() }
     } message: {
       Text(
-        "此操作会把 IPv4 默认路由交给 HushWire；TOML 的 excluded_ips 与 Peer endpoint 保持直连。DNS 是否修改取决于上方设置。请仅在已验证的服务端和可恢复网络环境中使用。"
+        "认证成功后，默认 IPv4 流量将通过 HushWire。配置中的直连例外和服务器地址保持直连。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。"
       )
     }
   }
 
-  private var connectButtonTitle: String {
-    switch controller.vpnStatus {
-    case .connecting:
-      return "正在启动…"
-    case .connected:
-      return controller.providerReady ? "已连接" : "正在配置…"
-    case .reasserting:
-      return "正在恢复…"
-    default:
-      return "连接"
+  private var pageHeading: some View {
+    Text(selectedPage.rawValue).font(MacClientStyle.pageTitle)
+      .frame(height: 32, alignment: .leading)
+      .padding(.bottom, selectedPage == .connection ? 16 : selectedPage == .configuration ? 8 : 0)
+  }
+
+  private var importButton: some View {
+    Button("导入配置…", systemImage: "square.and.arrow.down") { isImportingConfiguration = true }
+      .buttonStyle(MacClientButtonStyle())
+      .disabled(!controller.canEditNetworkPolicy)
+      .keyboardShortcut("o")
+  }
+
+  @ViewBuilder
+  private var connectionPage: some View {
+    MacClientCard {
+      HStack(alignment: .center, spacing: 16) {
+        Image(systemName: statusSymbol)
+          .font(.system(size: 22, weight: .medium))
+          .foregroundStyle(statusColor)
+          .frame(width: 40, height: 40)
+          .background(statusColor.opacity(0.08), in: Circle())
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(statusTitle).font(MacClientStyle.heading).frame(minHeight: 22)
+          Text(compactStatusDetail).font(MacClientStyle.small).foregroundStyle(
+            MacClientStyle.secondary
+          ).fixedSize(
+            horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+        if controller.isBusy { ProgressView().controlSize(.small) }
+        connectionAction
+      }
+    }
+
+    if let summary = controller.configurationSummary {
+      HStack(spacing: 16) {
+        trafficCard(title: "累计上传", symbol: "arrow.up.right", bytes: totalBytes(\.txBytes))
+        trafficCard(title: "累计下载", symbol: "arrow.down.left", bytes: totalBytes(\.rxBytes))
+      }
+      section("当前配置", symbol: "network") {
+        LazyVGrid(columns: MacClientStyle.columns, alignment: .leading, spacing: 12) {
+          MacClientField(
+            title: "服务器", value: summary.endpoints.joined(separator: "\n"), monospaced: true)
+          MacClientField(title: "隧道地址", value: summary.interface, monospaced: true)
+          MacClientField(title: "协议", value: summary.transport, monospaced: true)
+          MacClientField(title: "路由模式", value: policyTitle(summary.routePolicy))
+          MacClientField(title: "MTU", value: "\(summary.mtu)", monospaced: true)
+          MacClientField(
+            title: "DNS", value: summary.dnsServers.isEmpty ? "系统 DNS" : summary.dnsDescription)
+        }
+      }
+      if !controller.peerStatuses.isEmpty { peersSection }
+    } else {
+      section("添加你的服务器", symbol: "doc.badge.plus") {
+        Text("导入 TOML 配置，查看服务器和流量范围，然后连接。")
+          .foregroundStyle(.secondary)
+        Button("导入配置…") { isImportingConfiguration = true }
+          .disabled(!controller.canEditNetworkPolicy)
+        if controller.installationState != .installed {
+          Button("设置系统扩展", systemImage: "arrow.right") { selectedPage = .diagnostics }
+            .buttonStyle(.link)
+        }
+      }
+    }
+    if isRecovering || controller.configurationSummary == nil { activityNotice }
+  }
+
+  private var configurationPage: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      MacClientCard(inset: 20, radius: 12, spacing: 16) {
+        HStack {
+          Text("路由模式").font(MacClientStyle.heading).frame(minHeight: 22)
+          Spacer()
+          Text(controller.canEditNetworkPolicy ? "可编辑" : "只读")
+            .font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(MacClientStyle.dataBackground, in: Capsule())
+            .help("连接期间不能修改配置；断开后可编辑路由模式和 DNS。")
+        }
+        HStack(spacing: 2) {
+          ForEach(HushWireRoutePolicy.allCases) { policy in
+            Button {
+              controller.selectRoutePolicy(policy)
+            } label: {
+              Text(configurationPolicyTitle(policy))
+                .font(
+                  MacClientStyle.body.weight(
+                    controller.selectedRoutePolicy == policy ? .medium : .regular)
+                )
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                  controller.selectedRoutePolicy == policy ? MacClientStyle.card : .clear,
+                  in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(controller.selectedRoutePolicy == policy ? .isSelected : [])
+          }
+        }
+        .padding(4)
+        .background(MacClientStyle.muted.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .disabled(!controller.canEditNetworkPolicy)
+        Text(policyDetail).font(MacClientStyle.small).foregroundStyle(MacClientStyle.muted)
+      }
+      section("DNS 设置", symbol: "globe") {
+        VStack(alignment: .leading, spacing: 8) {
+          Text(controller.canConfigureDNS ? "自定义 DNS 服务器（可选）" : "指定地址模式保持系统 DNS")
+            .font(MacClientStyle.small).foregroundStyle(MacClientStyle.secondary)
+            .frame(minHeight: 24, alignment: .leading)
+          TextField("例如：1.1.1.1, 8.8.8.8", text: $controller.dnsServersText)
+            .font(MacClientStyle.mono).textFieldStyle(.plain)
+            .frame(minHeight: 18)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 6))
+            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(MacClientStyle.fieldBorder) }
+            .disabled(!controller.canEditNetworkPolicy || !controller.canConfigureDNS)
+            .help("留空时保持系统 DNS；多个 IPv4 地址用逗号分隔。")
+        }
+      }
+      section("连接详情", symbol: "server.rack") {
+        HStack(alignment: .top, spacing: 16) {
+          configurationField(
+            "服务器",
+            value: controller.configurationSummary?.endpoints.joined(separator: "\n") ?? "未导入配置")
+          configurationField("隧道地址", value: controller.configurationSummary?.interface ?? "—")
+        }
+        Divider().opacity(0.5)
+        routeDisclosure(
+          "包含路由", routes: controller.configurationSummary?.routes,
+          isExpanded: $isShowingIncludedRoutes, minimumHeight: 74)
+        routeDisclosure(
+          "直连例外 (Direct)", routes: controller.configurationSummary?.directRoutes,
+          isExpanded: $isShowingDirectRoutes, minimumHeight: 58)
+      }
+      VStack(spacing: 12) {
+        Button {
+          controller.saveVPNConfiguration()
+        } label: {
+          Text("保存 VPN 配置").font(MacClientStyle.body.weight(.semibold))
+            .frame(maxWidth: .infinity).padding(.vertical, 12)
+            .foregroundStyle(.white)
+            .background(MacClientStyle.accent, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 384)
+        .disabled(!controller.canEditNetworkPolicy || controller.configurationSummary == nil)
+        .opacity(
+          !controller.canEditNetworkPolicy || controller.configurationSummary == nil ? 0.4 : 1)
+        Label("全局模式仅支持 IPv4 流量且需要确认", systemImage: "info.circle")
+          .font(MacClientStyle.small).foregroundStyle(MacClientStyle.muted)
+      }
+      .frame(maxWidth: .infinity).padding(.top, 16).padding(.bottom, 16)
+      activityNotice
     }
   }
 
-  private var safetyBoundaryText: String {
-    switch controller.selectedRoutePolicy {
-    case .hostRoutesOnly:
-      return "主机路由边界：仅安装 TOML 中的 /32 路由；不设置默认路由、不修改 DNS，也不运行提权脚本。"
-    case .splitRoutes:
-      return "分流边界：单 Peer、最多 256 条非默认 IPv4 CIDR；认证后才安装路由与可选 DNS；自动排除被路由覆盖的 endpoint。"
-    case .fullTunnel:
-      return "默认隧道边界：单 Peer、恰好一条 0.0.0.0/0；可用更具体规则覆盖 excluded_ips；认证后才接管流量。"
+  private var diagnosticsPage: some View {
+    VStack(alignment: .leading, spacing: 24) {
+      HStack(spacing: 10) {
+        Image(systemName: statusSymbol)
+        Text(statusTitle).fontWeight(.medium)
+      }
+      .font(.callout)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(12)
+      .foregroundStyle(isRecovering ? MacClientStyle.warningText : statusColor)
+      .background(
+        isRecovering ? MacClientStyle.warningBackground : statusColor.opacity(0.09),
+        in: RoundedRectangle(cornerRadius: 8)
+      )
+      .overlay {
+        RoundedRectangle(cornerRadius: 8).strokeBorder(statusColor.opacity(0.18))
+      }
+      section("系统状态", symbol: "desktopcomputer") {
+        LazyVGrid(columns: MacClientStyle.columns, alignment: .leading, spacing: 16) {
+          MacClientField(title: "VPN 状态", value: controller.vpnStatusTitle)
+          MacClientField(
+            title: "服务器地址",
+            value: controller.configurationSummary?.endpoints.joined(separator: "\n") ?? "未配置",
+            monospaced: true)
+          MacClientField(title: "系统扩展", value: controller.installationState.title)
+          MacClientField(
+            title: "最近握手",
+            value: controller.lastHandshake.isEmpty ? "暂无握手记录" : controller.lastHandshake,
+            monospaced: true)
+          MacClientField(title: "最近认证流量", value: latestPeerActivity)
+          MacClientField(title: "累计流量（当前会话）", value: sessionTraffic, monospaced: true)
+        }
+      }
+      section("维护", symbol: "wrench.and.screwdriver") {
+        MacClientValueRow(title: "客户端版本", value: appVersion)
+        Divider()
+        MacClientValueRow(
+          title: "扩展标识", value: SystemExtensionConstants.extensionBundleIdentifier, monospaced: true
+        )
+        Divider()
+        HStack {
+          if controller.installationState == .awaitingApproval {
+            Text("请在系统设置中允许 HushWire 扩展。")
+              .font(.caption).foregroundStyle(.secondary)
+          } else if !controller.canEditNetworkPolicy {
+            Text("断开后可维护系统扩展。").font(.caption).foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 8)
+          Button(controller.installationState == .installed ? "重新激活扩展" : "激活扩展") {
+            controller.requestSystemExtensionActivation()
+          }
+          .disabled(!controller.canEditNetworkPolicy)
+        }
+      }
+      section("最新活动", symbol: "text.alignleft") {
+        ScrollView {
+          Text(HushWireRedactor.redact(controller.activity))
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(12)
+        }
+        .frame(height: 128)
+        .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 8))
+      }
+      VStack(spacing: 8) {
+        Button(
+          copiedReport ? "已复制诊断信息" : "复制诊断信息",
+          systemImage: copiedReport ? "checkmark" : "doc.on.doc"
+        ) {
+          NSPasteboard.general.clearContents()
+          copiedReport = NSPasteboard.general.setString(diagnosticsReport, forType: .string)
+          Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            copiedReport = false
+          }
+        }
+        .buttonStyle(MacClientButtonStyle(kind: .outline))
+        Text("不含密钥").font(.caption).foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity)
     }
+  }
+
+  private var peersSection: some View {
+    MacClientCard(inset: 16, spacing: 12) {
+      Text("对端会话").font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
+        .frame(minHeight: 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 9)
+        .overlay(alignment: .bottom) { Divider() }
+      if controller.peerStatuses.isEmpty {
+        Text(controller.vpnStatus == .connected ? "正在等待认证流量…" : "连接后可查看对端健康与收发流量。")
+          .foregroundStyle(.secondary)
+      }
+      ForEach(controller.peerStatuses) { peer in
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 24) {
+            inlineField("名称", value: peer.name)
+            inlineField("端点", value: peer.endpoint ?? "等待确认")
+            inlineField("最近认证流量", value: peer.healthDescription)
+          }
+          VStack(alignment: .leading, spacing: 8) {
+            inlineField("名称", value: peer.name)
+            inlineField("端点", value: peer.endpoint ?? "等待确认")
+            inlineField("最近认证流量", value: peer.healthDescription)
+          }
+        }
+        if peer.id != controller.peerStatuses.last?.id { Divider() }
+      }
+    }
+  }
+
+  private var activityNotice: some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "info.circle")
+      Text(HushWireRedactor.redact(controller.activity)).textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .font(.caption).foregroundStyle(.secondary)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private var connectionAction: some View {
+    if controller.vpnStatus == .connected || controller.vpnStatus == .reasserting
+      || controller.vpnStatus == .connecting
+    {
+      Button(controller.vpnStatus == .connecting ? "取消连接" : "断开连接") {
+        controller.stopTunnel()
+      }
+      .buttonStyle(MacClientButtonStyle())
+    } else {
+      Button(controller.vpnStatus == .disconnecting ? "正在断开…" : "连接") {
+        if controller.isFullTunnelSelected {
+          isConfirmingFullTunnelConnection = true
+        } else {
+          controller.startTunnel()
+        }
+      }
+      .buttonStyle(MacClientButtonStyle(kind: .primary))
+      .disabled(!controller.canEditNetworkPolicy || controller.configurationSummary == nil)
+    }
+  }
+
+  private func section<Content: View>(
+    _ title: String, symbol: String, @ViewBuilder content: () -> Content
+  ) -> some View {
+    MacClientCard(
+      inset: selectedPage == .diagnostics ? 24 : 20, radius: selectedPage == .connection ? 8 : 12
+    ) {
+      Text(title).font(MacClientStyle.heading).frame(minHeight: 22)
+      content()
+    }
+  }
+
+  private func routeDisclosure(
+    _ title: String, routes: [String]?, isExpanded: Binding<Bool>, minimumHeight: CGFloat
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        isExpanded.wrappedValue.toggle()
+      } label: {
+        HStack {
+          Text(title).font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
+          Spacer()
+          Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+            .font(.system(size: 12)).foregroundStyle(MacClientStyle.muted)
+        }
+        .frame(minHeight: 20).padding(.vertical, 4).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(isExpanded.wrappedValue ? "已展开" : "已折叠")
+      if isExpanded.wrappedValue {
+        ScrollView {
+          Text(routes.map { $0.isEmpty ? "无" : $0.joined(separator: "\n") } ?? "导入配置后显示")
+            .font(.custom("JetBrainsMono-Regular", size: 16)).lineSpacing(4).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(12)
+        }
+        .frame(height: max(minimumHeight, min(168, CGFloat(routes?.count ?? 0) * 24 + 26)))
+        .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+          RoundedRectangle(cornerRadius: 6).strokeBorder(MacClientStyle.fieldBorder.opacity(0.5))
+        }
+        .help("路由来自 TOML 配置。修改后重新导入即可更新；此处只读，不展示密钥。")
+      }
+    }
+  }
+
+  private func trafficCard(title: String, symbol: String, bytes: UInt64) -> some View {
+    MacClientCard(spacing: 0) {
+      Text(controller.providerReady ? "当前会话" : "连接后显示")
+        .font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary).frame(height: 14)
+      Text(title).font(MacClientStyle.heading).frame(height: 22).padding(.top, 8).padding(
+        .bottom, 4)
+      Text(
+        controller.providerReady
+          ? ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
+          : "—"
+      )
+      .font(.custom("JetBrainsMono-Regular", size: 20)).monospacedDigit()
+      .foregroundStyle(MacClientStyle.accent).frame(height: 28)
+    }
+  }
+
+  private func inlineField(_ title: String, value: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text(title).font(MacClientStyle.label).foregroundStyle(MacClientStyle.muted).fixedSize()
+      Text(value).font(MacClientStyle.mono).textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .frame(minHeight: 18)
+  }
+
+  private func configurationField(_ title: String, value: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).font(MacClientStyle.label).foregroundStyle(MacClientStyle.secondary)
+        .frame(minHeight: 24, alignment: .leading)
+      Text(value).font(MacClientStyle.mono).textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 18, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(MacClientStyle.fieldBorder) }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .help("来自已导入的 TOML 配置；只读。")
+  }
+
+  private func configurationPolicyTitle(_ policy: HushWireRoutePolicy) -> String {
+    switch policy {
+    case .hostRoutesOnly: "指定地址"
+    case .splitRoutes: "自定义分流"
+    case .fullTunnel: "全局"
+    }
+  }
+
+  private func policyTitle(_ policy: HushWireRoutePolicy) -> String {
+    policy == .hostRoutesOnly ? "指定主机" : policy.title
+  }
+
+  private var policyDetail: String {
+    switch controller.selectedRoutePolicy {
+    case .hostRoutesOnly: "仅转发指定列表中的 /32 地址至隧道"
+    case .splitRoutes: "按配置中的 IPv4 网段分流，服务器地址保持直连"
+    case .fullTunnel: "默认 IPv4 流量走隧道，直连例外与服务器地址保持直连"
+    }
+  }
+
+  private var compactStatusDetail: String {
+    if controller.vpnStatus == .connected && controller.providerReady && !isRecovering {
+      return "隧道已就绪"
+    }
+    if controller.vpnStatus == .disconnected || controller.vpnStatus == .invalid {
+      return "尚未建立隧道"
+    }
+    return statusDetail
+  }
+
+  private func totalBytes(_ keyPath: KeyPath<HushWirePeerStatus, UInt64>) -> UInt64 {
+    controller.peerStatuses.reduce(0) { total, peer in
+      let (sum, overflow) = total.addingReportingOverflow(peer[keyPath: keyPath])
+      return overflow ? UInt64.max : sum
+    }
+  }
+
+  private var statusTitle: String {
+    switch controller.vpnStatus {
+    case .invalid, .disconnected: "未连接"
+    case .connecting: "正在连接"
+    case .connected:
+      if !controller.providerReady {
+        "正在配置"
+      } else if controller.peerStatuses.contains(where: \.isStale) {
+        "正在恢复"
+      } else {
+        "已连接"
+      }
+    case .reasserting: "正在恢复"
+    case .disconnecting: "正在断开"
+    @unknown default: "状态未知"
+    }
+  }
+
+  private var statusDetail: String {
+    switch controller.vpnStatus {
+    case .invalid, .disconnected: "当前设备流量由系统网络处理。"
+    case .connecting: "正在启动隧道并与服务器建立会话。"
+    case .connected:
+      if !controller.providerReady {
+        "正在应用隧道配置。"
+      } else if controller.peerStatuses.contains(where: \.isStale) {
+        "对端认证已超时，正在尝试恢复连接。"
+      } else {
+        "隧道已就绪，按当前路由配置转发流量。"
+      }
+    case .reasserting: "网络路径发生变化，正在恢复连接。"
+    case .disconnecting: "正在等待 macOS 完成隧道退出。"
+    @unknown default: "请在诊断页查看系统状态。"
+    }
+  }
+
+  private var statusColor: Color {
+    if isRecovering {
+      return MacClientStyle.warning
+    }
+    if controller.vpnStatus == .connected && controller.providerReady {
+      return MacClientStyle.healthy
+    }
+    if controller.vpnStatus == .connecting || controller.vpnStatus == .connected {
+      return MacClientStyle.accent
+    }
+    return .secondary
+  }
+
+  private var statusSymbol: String {
+    if isRecovering {
+      return "arrow.triangle.2.circlepath"
+    }
+    if controller.vpnStatus == .connected && controller.providerReady {
+      return "checkmark.shield.fill"
+    }
+    if controller.vpnStatus == .connecting || controller.vpnStatus == .disconnecting
+      || controller.vpnStatus == .connected
+    {
+      return "clock"
+    }
+    return "shield"
+  }
+
+  private var isRecovering: Bool {
+    controller.vpnStatus == .reasserting
+      || (controller.vpnStatus == .connected && controller.providerReady
+        && controller.peerStatuses.contains(where: \.isStale))
+  }
+
+  private var latestPeerActivity: String {
+    guard controller.providerReady, !controller.peerStatuses.isEmpty else { return "暂无认证流量" }
+    return controller.peerStatuses.map { "\($0.name) · \($0.healthDescription)" }.joined(
+      separator: "\n")
+  }
+
+  private var sessionTraffic: String {
+    guard controller.providerReady else { return "—" }
+    let upload = ByteCountFormatter.string(
+      fromByteCount: Int64(clamping: totalBytes(\.txBytes)), countStyle: .binary)
+    let download = ByteCountFormatter.string(
+      fromByteCount: Int64(clamping: totalBytes(\.rxBytes)), countStyle: .binary)
+    return "↑ \(upload)  ↓ \(download)"
+  }
+
+  private var pageSubtitle: String {
+    switch selectedPage {
+    case .connection: "你的连接状态与网络活动。"
+    case .configuration: "选择哪些流量通过隧道，哪些保持直连。"
+    case .diagnostics: "查看系统状态、对端会话与最新活动。"
+    }
+  }
+
+  private var appVersion: String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+  }
+
+  private var diagnosticsReport: String {
+    HushWireRedactor.redact(
+      [
+        "HushWire macOS \(appVersion)",
+        "VPN: \(controller.vpnStatusTitle)",
+        "Extension: \(controller.installationState.title)",
+        "Policy: \(controller.configurationSummary?.routePolicy.title ?? "未配置")",
+        "Endpoint: \(controller.configurationSummary?.endpointDescription ?? "未配置")",
+        "DNS: \(controller.configurationSummary?.dnsDescription ?? "未配置")",
+        "Handshake: \(controller.lastHandshake)",
+        controller.peerStatuses.map {
+          "\($0.name): \($0.healthDescription), \($0.trafficDescription)"
+        }.joined(separator: "\n"),
+        "Activity: \(controller.activity)",
+      ].joined(separator: "\n"))
   }
 }

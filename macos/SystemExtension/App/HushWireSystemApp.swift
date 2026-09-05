@@ -2,14 +2,20 @@ import SwiftUI
 
 @main
 struct HushWireSystemApp: App {
+  init() { MacClientStyle.registerFonts() }
   @StateObject private var controller = SystemExtensionController()
 
   var body: some Scene {
     WindowGroup {
-      SystemExtensionContentView(controller: controller)
-        .frame(minWidth: 760, minHeight: 600)
+      SystemExtensionContentView(
+        controller: controller,
+        selectedPage: CommandLine.arguments.contains("--show-configuration")
+          ? .configuration : .connection
+      )
+      .frame(minWidth: 800, minHeight: 600)
     }
-    .defaultSize(width: 900, height: 760)
+    .defaultSize(width: 1020, height: 780)
+    .windowStyle(.hiddenTitleBar)
     .windowResizability(.contentMinSize)
   }
 }
