@@ -22,8 +22,9 @@ struct SystemExtensionContentView: View {
   @ObservedObject var controller: SystemExtensionController
   @State var selectedPage: MacClientPage = .connection
   @State private var isImportingConfiguration = false
-  @State private var isConfirmingFullTunnelConnection = false
   @State private var copiedReport = false
+  @State private var copiedLog = false
+  @State private var isShowingConnectionLog = true
   @State private var isShowingIncludedRoutes = true
   @State private var isShowingDirectRoutes = true
 
@@ -65,8 +66,10 @@ struct SystemExtensionContentView: View {
                 selectedPage == page ? MacClientStyle.accent.opacity(0.12) : .clear,
                 in: RoundedRectangle(cornerRadius: 8)
               )
+              .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("navigation.\(page.rawValue)")
             .accessibilityAddTraits(selectedPage == page ? .isSelected : [])
           }
         }
@@ -128,12 +131,12 @@ struct SystemExtensionContentView: View {
         controller.importConfiguration(from: url)
       }
     }
-    .alert("连接 IPv4 全局隧道？", isPresented: $isConfirmingFullTunnelConnection) {
-      Button("取消", role: .cancel) {}
-      Button("确认并连接") { controller.startTunnel() }
+    .alert("允许此配置使用全局隧道？", isPresented: $controller.isAwaitingConnectionConsent) {
+      Button("取消", role: .cancel) { controller.cancelConnectionConsent() }
+      Button("允许并连接") { controller.confirmConnectionConsent() }
     } message: {
       Text(
-        "认证成功后，默认 IPv4 流量将通过 HushWire。配置中的直连例外和服务器地址保持直连。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。"
+        "默认 IPv4 流量将通过 HushWire，IPv6 请求将被阻断。IPv4 直连例外和服务器地址保持直连；断开后恢复系统网络。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。\n\n记住对此配置的授权，后续连接不再询问；配置或 DNS 变化后需要重新确认。"
       )
     }
   }
@@ -153,6 +156,20 @@ struct SystemExtensionContentView: View {
 
   @ViewBuilder
   private var connectionPage: some View {
+    if let message = controller.extensionUpdateMessage {
+      MacClientCard(inset: 16, spacing: 8) {
+        Label("系统扩展", systemImage: "puzzlepiece.extension")
+          .font(MacClientStyle.heading)
+        Text(message).font(MacClientStyle.small)
+          .fixedSize(horizontal: false, vertical: true)
+        if controller.installedExtensionBuild != nil {
+          Text(
+            "已启用 \(controller.installedExtensionBuild ?? "—") · 随 App 提供 \(controller.bundledExtensionBuild ?? "—")"
+          )
+          .font(MacClientStyle.small).foregroundStyle(.secondary)
+        }
+      }
+    }
     MacClientCard {
       HStack(alignment: .center, spacing: 16) {
         Image(systemName: statusSymbol)
@@ -169,10 +186,45 @@ struct SystemExtensionContentView: View {
             horizontal: false, vertical: true)
         }
         Spacer(minLength: 0)
-        if controller.isBusy { ProgressView().controlSize(.small) }
+        if controller.isBusy || controller.feedback.isConnecting {
+          ProgressView().controlSize(.small)
+            .accessibilityLabel("正在连接，\(controller.feedback.phase.title)")
+        }
         connectionAction
       }
     }
+
+    if let failure = controller.feedback.failure {
+      MacClientCard(inset: 16) {
+        Label(
+          controller.feedback.phase == .unconfirmed ? "连接状态未确认" : "连接失败",
+          systemImage: "exclamationmark.triangle.fill"
+        ).font(MacClientStyle.heading).foregroundStyle(.red)
+        Text(failure).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        Text("可复制下方连接日志排查；重新连接会开始一次新的尝试。")
+          .font(MacClientStyle.small).foregroundStyle(.secondary)
+      }
+      .accessibilityIdentifier("connection.failure")
+    }
+    if controller.isFullTunnelSelected {
+      MacClientCard(inset: 16, spacing: 8) {
+        Label(
+          "IPv6：\(ipv6Description)",
+          systemImage: ipv6Warning ? "exclamationmark.shield" : "shield.lefthalf.filled"
+        )
+        .font(MacClientStyle.heading)
+        .foregroundStyle(ipv6Warning ? MacClientStyle.warning : MacClientStyle.primary)
+        Text(
+          ipv6Warning
+            ? "请在诊断页更新系统扩展，并断开重连。当前不能确认 IPv6 防绕行保护。"
+            : "全局连接期间阻断 IPv6；不提供 IPv6 转发。断开后恢复系统网络。"
+        )
+        .font(MacClientStyle.small).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+      .accessibilityIdentifier("connection.ipv6Protection")
+    }
+    connectionLog
 
     if let summary = controller.configurationSummary {
       HStack(spacing: 16) {
@@ -288,7 +340,7 @@ struct SystemExtensionContentView: View {
         .disabled(!controller.canEditNetworkPolicy || controller.configurationSummary == nil)
         .opacity(
           !controller.canEditNetworkPolicy || controller.configurationSummary == nil ? 0.4 : 1)
-        Label("全局模式仅支持 IPv4 流量且需要确认", systemImage: "info.circle")
+        Label("全局模式：IPv4 走隧道，IPv6 阻断；首次或配置变化时确认", systemImage: "info.circle")
           .font(MacClientStyle.small).foregroundStyle(MacClientStyle.muted)
       }
       .frame(maxWidth: .infinity).padding(.top, 16).padding(.bottom, 16)
@@ -327,10 +379,18 @@ struct SystemExtensionContentView: View {
             monospaced: true)
           MacClientField(title: "最近认证流量", value: latestPeerActivity)
           MacClientField(title: "累计流量（当前会话）", value: sessionTraffic, monospaced: true)
+          MacClientField(title: "IPv6 策略", value: ipv6Description)
+          MacClientField(title: "IPv6 丢弃（当前会话）", value: ipv6DropDescription)
         }
       }
       section("维护", symbol: "wrench.and.screwdriver") {
         MacClientValueRow(title: "客户端版本", value: appVersion)
+        Divider()
+        MacClientValueRow(
+          title: "已启用 / 随 App 提供的扩展版本",
+          value:
+            "\(controller.installedExtensionBuild ?? "—") / \(controller.bundledExtensionBuild ?? "—")"
+        )
         Divider()
         MacClientValueRow(
           title: "扩展标识", value: SystemExtensionConstants.extensionBundleIdentifier, monospaced: true
@@ -344,24 +404,14 @@ struct SystemExtensionContentView: View {
             Text("断开后可维护系统扩展。").font(.caption).foregroundStyle(.secondary)
           }
           Spacer(minLength: 8)
-          Button(controller.installationState == .installed ? "重新激活扩展" : "激活扩展") {
+          Button("检查扩展更新") {
             controller.requestSystemExtensionActivation()
           }
           .disabled(!controller.canEditNetworkPolicy)
         }
       }
-      section("最新活动", symbol: "text.alignleft") {
-        ScrollView {
-          Text(HushWireRedactor.redact(controller.activity))
-            .font(.system(size: 12, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .padding(12)
-        }
-        .frame(height: 128)
-        .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 8))
-      }
+      connectionLog
+      activityNotice
       VStack(spacing: 8) {
         Button(
           copiedReport ? "已复制诊断信息" : "复制诊断信息",
@@ -413,32 +463,98 @@ struct SystemExtensionContentView: View {
   private var activityNotice: some View {
     HStack(alignment: .top, spacing: 8) {
       Image(systemName: "info.circle")
-      Text(HushWireRedactor.redact(controller.activity)).textSelection(.enabled)
+      Text(HushWireConnectionFeedback.safeText(controller.activity)).textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
     }
     .font(.caption).foregroundStyle(.secondary)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private var connectionLog: some View {
+    MacClientCard(inset: 16, spacing: 12) {
+      DisclosureGroup(isExpanded: $isShowingConnectionLog) {
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Text("本窗口最近 150 条事件 · 已隐藏密钥")
+              .font(MacClientStyle.small).foregroundStyle(.secondary)
+            Spacer()
+            Button(copiedLog ? "已复制" : "复制日志") {
+              NSPasteboard.general.clearContents()
+              copiedLog = NSPasteboard.general.setString(
+                controller.feedback.logText, forType: .string)
+              Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                copiedLog = false
+              }
+            }.disabled(controller.feedback.entries.isEmpty)
+            Button("清空显示") { controller.clearConnectionLog() }
+              .disabled(controller.feedback.entries.isEmpty)
+          }
+          ScrollViewReader { proxy in
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: 6) {
+                if controller.feedback.entries.isEmpty {
+                  Text("点击连接后，这里将显示配置校验、扩展启动、认证与最终结果。")
+                    .foregroundStyle(.secondary)
+                }
+                ForEach(controller.feedback.entries) { entry in
+                  HStack(alignment: .top, spacing: 8) {
+                    Text(entry.date, format: .dateTime.hour().minute().second())
+                      .foregroundStyle(.secondary).fixedSize()
+                    Text("[\(entry.source)] \(entry.message)")
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                  }
+                  .id(entry.id)
+                }
+              }
+              .font(.system(size: 11, design: .monospaced))
+              .textSelection(.enabled)
+              .padding(10)
+            }
+            .frame(height: selectedPage == .diagnostics ? 260 : 150)
+            .background(MacClientStyle.canvas, in: RoundedRectangle(cornerRadius: 8))
+            .onAppear {
+              if let last = controller.feedback.entries.last?.id {
+                proxy.scrollTo(last, anchor: .bottom)
+              }
+            }
+            .onChange(of: controller.feedback.entries.last?.id) { _, last in
+              if let last { proxy.scrollTo(last, anchor: .bottom) }
+            }
+          }
+        }.padding(.top, 10)
+      } label: {
+        HStack {
+          Text("连接日志").font(MacClientStyle.heading)
+          Spacer()
+          if controller.feedback.isConnecting {
+            Text("已等待 \(controller.feedback.elapsedSeconds) 秒")
+              .font(MacClientStyle.small).foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
+    .accessibilityIdentifier("connection.log")
+  }
+
   @ViewBuilder
   private var connectionAction: some View {
-    if controller.vpnStatus == .connected || controller.vpnStatus == .reasserting
+    if controller.feedback.isConnecting || controller.vpnStatus == .connected
+      || controller.vpnStatus == .reasserting
       || controller.vpnStatus == .connecting
     {
-      Button(controller.vpnStatus == .connecting ? "取消连接" : "断开连接") {
+      Button(
+        controller.feedback.isConnecting || controller.vpnStatus == .connecting ? "取消连接" : "断开连接"
+      ) {
         controller.stopTunnel()
       }
       .buttonStyle(MacClientButtonStyle())
     } else {
       Button(controller.vpnStatus == .disconnecting ? "正在断开…" : "连接") {
-        if controller.isFullTunnelSelected {
-          isConfirmingFullTunnelConnection = true
-        } else {
-          controller.startTunnel()
-        }
+        controller.requestConnection()
       }
       .buttonStyle(MacClientButtonStyle(kind: .primary))
-      .disabled(!controller.canEditNetworkPolicy || controller.configurationSummary == nil)
+      .disabled(!controller.canConnect || controller.configurationSummary == nil)
     }
   }
 
@@ -544,11 +660,13 @@ struct SystemExtensionContentView: View {
     switch controller.selectedRoutePolicy {
     case .hostRoutesOnly: "仅转发指定列表中的 /32 地址至隧道"
     case .splitRoutes: "按配置中的 IPv4 网段分流，服务器地址保持直连"
-    case .fullTunnel: "默认 IPv4 流量走隧道，直连例外与服务器地址保持直连"
+    case .fullTunnel: "IPv4 默认走隧道，IPv6 阻断；IPv4 直连例外与服务器地址保持直连"
     }
   }
 
   private var compactStatusDetail: String {
+    if controller.feedback.failure != nil { return "请查看下方原因与连接日志。" }
+    if controller.feedback.isConnecting { return controller.feedback.phase.title }
     if controller.vpnStatus == .connected && controller.providerReady && !isRecovering {
       return "隧道已就绪"
     }
@@ -556,6 +674,22 @@ struct SystemExtensionContentView: View {
       return "尚未建立隧道"
     }
     return statusDetail
+  }
+
+  private var ipv6Description: String {
+    controller.ipv6Status.description(
+      tunnelReady: controller.providerReady, fullTunnel: controller.isFullTunnelSelected)
+  }
+
+  private var ipv6Warning: Bool {
+    controller.ipv6Status.needsAttention(
+      tunnelReady: controller.providerReady, fullTunnel: controller.isFullTunnelSelected)
+  }
+
+  private var ipv6DropDescription: String {
+    guard controller.providerReady, controller.ipv6Status.active else { return "—" }
+    return
+      "\(controller.ipv6Status.droppedPackets) 包 / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: controller.ipv6Status.droppedBytes), countStyle: .binary))"
   }
 
   private func totalBytes(_ keyPath: KeyPath<HushWirePeerStatus, UInt64>) -> UInt64 {
@@ -566,7 +700,9 @@ struct SystemExtensionContentView: View {
   }
 
   private var statusTitle: String {
-    switch controller.vpnStatus {
+    if controller.feedback.failure != nil { return controller.feedback.phase.title }
+    if controller.feedback.isConnecting { return "正在连接" }
+    return switch controller.vpnStatus {
     case .invalid, .disconnected: "未连接"
     case .connecting: "正在连接"
     case .connected:
@@ -602,6 +738,7 @@ struct SystemExtensionContentView: View {
   }
 
   private var statusColor: Color {
+    if controller.feedback.failure != nil { return .red }
     if isRecovering {
       return MacClientStyle.warning
     }
@@ -615,6 +752,7 @@ struct SystemExtensionContentView: View {
   }
 
   private var statusSymbol: String {
+    if controller.feedback.failure != nil { return "exclamationmark.shield" }
     if isRecovering {
       return "arrow.triangle.2.circlepath"
     }
@@ -671,11 +809,13 @@ struct SystemExtensionContentView: View {
         "Policy: \(controller.configurationSummary?.routePolicy.title ?? "未配置")",
         "Endpoint: \(controller.configurationSummary?.endpointDescription ?? "未配置")",
         "DNS: \(controller.configurationSummary?.dnsDescription ?? "未配置")",
+        "IPv6: \(ipv6Description); dropped: \(ipv6DropDescription)",
         "Handshake: \(controller.lastHandshake)",
         controller.peerStatuses.map {
           "\($0.name): \($0.healthDescription), \($0.trafficDescription)"
         }.joined(separator: "\n"),
-        "Activity: \(controller.activity)",
+        "Activity: \(HushWireConnectionFeedback.safeText(controller.activity))",
+        "Connection log:\n\(controller.feedback.logText)",
       ].joined(separator: "\n"))
   }
 }

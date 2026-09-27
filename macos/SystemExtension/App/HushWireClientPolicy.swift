@@ -1,0 +1,41 @@
+import CryptoKit
+import Foundation
+
+enum HushWireConnectionConsent {
+  static let defaultsKey = "hushwire.macos.full-tunnel-consent.v1"
+
+  static func fingerprint(configuration: Data, policy: HushWireNetworkPolicy) -> String {
+    // Only the digest is persisted. Neither TOML nor keys are put in preferences.
+    struct Scope: Encodable {
+      let revision = "ipv4-full-ipv6-blocked-v1"
+      let configurationDigest: Data
+      let routePolicy: String
+      let dnsServers: [String]
+    }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let scope = Scope(
+      configurationDigest: Data(SHA256.hash(data: configuration)),
+      routePolicy: policy.routePolicy.rawValue, dnsServers: policy.dnsServers)
+    // Scope consists only of infallibly encodable strings/data/arrays.
+    let encoded = try! encoder.encode(scope)
+    return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+  }
+}
+
+enum HushWireExtensionUpdatePolicy {
+  static func isCurrent(installedBuild: String?, bundledBuild: String?) -> Bool {
+    guard let installedBuild, !installedBuild.isEmpty,
+      let bundledBuild, !bundledBuild.isEmpty
+    else { return false }
+    // Never downgrade a newer extension installed by another app copy.
+    return installedBuild.compare(bundledBuild, options: .numeric) != .orderedAscending
+  }
+
+  static func shouldAutomaticallyUpdate(
+    needsUpdate: Bool, vpnStateKnown: Bool, disconnected: Bool,
+    busy: Bool, attempted: Bool
+  ) -> Bool {
+    needsUpdate && vpnStateKnown && disconnected && !busy && !attempted
+  }
+}

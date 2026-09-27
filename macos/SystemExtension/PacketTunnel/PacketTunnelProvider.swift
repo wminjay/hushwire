@@ -1,6 +1,7 @@
 import Darwin
 @preconcurrency import Foundation
 import HushWireCore
+import Network
 @preconcurrency import NetworkExtension
 import os
 
@@ -44,9 +45,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   }
 
   private let workQueue = DispatchQueue(label: "com.jamie.HushWire.PacketTunnel.provider")
-  private let endpointResolverQueue = DispatchQueue(
-    label: "com.jamie.HushWire.PacketTunnel.endpoint-resolver",
-    qos: .utility
+  private static let endpointWorker = HushWireBoundedOperation<HushWireEndpoint>(
+    label: "com.jamie.HushWire.PacketTunnel.endpoint-resolver"
   )
   private let logger = Logger(subsystem: "com.jamie.HushWire", category: "PacketTunnel")
   private var core: HushWireCoreRuntime?
@@ -60,6 +60,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   private var routeMetadata: [HushWireRouteMetadata] = []
   private var networkPolicy = HushWireNetworkPolicy.hostRoutesOnly
   private var lastHandshakeDescription: String?
+  private var recoveryDiagnostics = HushWireRecoveryDiagnostics()
+  private var pathMonitor: NWPathMonitor?
   private var activeConfiguration: Data?
   private var duplicateConfigurationCompletionHandlers: [CallbackBox<Data?>] = []
   private var endpointRefreshInFlight = Set<String>()
@@ -67,6 +69,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   private var pendingEndpointRouteCleanup: PendingEndpointRouteCleanup?
   private var awaitingConfiguration = false
   private var running = false
+  private var packetFamilyFilter = HushWirePacketFamilyFilter()
+  private static let configurationWorker = HushWireBoundedOperation<HushWireCoreRuntime>(
+    label: "com.jamie.HushWire.PacketTunnel.configuration"
+  )
+  private var preparingConfiguration: Data?
+  private var preparingCompletion: CallbackBox<Data?>?
+  private var runtimeGeneration = UUID()
+  #if os(macOS)
+    private var connectionStage = "starting"
+    private var connectionError: String?
+  #endif
+
+  private func reportConnectionStage(_ stage: String, _ message: String) {
+    #if os(macOS)
+      connectionStage = stage
+      recoveryDiagnostics.record(HushWireRedactor.redact(message))
+    #endif
+  }
 
   override func startTunnel(
     options: [String: NSObject]?,
@@ -78,9 +98,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     workQueue.async { [weak self] in
       guard let self else { return }
       do {
-        guard !running, core == nil else {
-          throw ProviderFailure.error(code: 1, description: "HushWire Packet Tunnel 已经在运行。")
+        guard !running, core == nil, !awaitingConfiguration else {
+          completion.call(
+            ProviderFailure.error(code: 1, description: "HushWire Packet Tunnel 已经在运行。"))
+          return
         }
+        runtimeGeneration = UUID()
+        packetFamilyFilter = HushWirePacketFamilyFilter()
+        startRecoveryDiagnostics()
+        #if os(macOS)
+          connectionError = nil
+        #endif
+        reportConnectionStage("starting", "系统扩展已启动，正在检查 VPN 策略")
         let providerConfiguration = try validatedProviderConfiguration()
         guard
           let configurationStorage =
@@ -112,6 +141,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         let networkPolicy = try HushWireNetworkPolicy(
           providerConfiguration: providerConfiguration
         )
+        guard let tunnelProtocol = self.protocolConfiguration as? NETunnelProviderProtocol else {
+          throw ProviderFailure.error(code: 16, description: "VPN 协议配置不可用。")
+        }
+        try HushWireRoutingProtection.validate(
+          tunnelProtocol, routePolicy: networkPolicy.routePolicy)
         let schemaVersion =
           (providerConfiguration["schemaVersion"] as? NSNumber)?.intValue
           ?? providerConfiguration["schemaVersion"] as? Int
@@ -178,6 +212,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         // Legacy iOS and current macOS starts receive the TOML over a private
         // provider-message channel. Secrets are never accepted in start options.
         scheduleConfigurationDeliveryTimeout()
+        reportConnectionStage("waiting", "等待客户端通过安全消息通道传入配置（最长 15 秒）")
         logger.info(
           "Packet Tunnel is waiting for private configuration delivery; routePolicy=\(networkPolicy.routePolicy.rawValue, privacy: .public)"
         )
@@ -198,7 +233,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         completion.call(())
         return
       }
-      self.logger.info("Packet Tunnel stopping; reason=\(reason.rawValue)")
+      self.logger.info(
+        "Packet Tunnel stopping; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) reason=\(reason.rawValue)"
+      )
+      self.recoveryDiagnostics.record("隧道停止，系统原因码 \(reason.rawValue)")
       self.tearDownRuntime()
       // The system tears down the virtual interface and its routes when the
       // provider finishes stopTunnel. Trying to replace the network settings
@@ -278,6 +316,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     workQueue.async { [weak self] in
       guard let self, runtime === self.core else { return }
       self.lastHandshakeDescription = "\(peerName) · \(roleName) · \(endpoint.displayString)"
+      self.recoveryDiagnostics.recordHandshake()
+      self.logger.info(
+        "Authenticated handshake; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) count=\(self.recoveryDiagnostics.handshakeCount)"
+      )
       self.activatePendingProtectedConfigurationIfNeeded(peerName: peerName)
       self.finishEndpointRouteTransitionIfNeeded(peerName: peerName, endpoint: endpoint)
     }
@@ -292,7 +334,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     logger.notice(
       "Rebinding UDP after \(silenceMilliseconds) ms without authenticated traffic from \(peerName, privacy: .public)"
     )
-    return transport.rebindUDP()
+    let succeeded = transport.rebindUDP()
+    recoveryDiagnostics.recordRebind(succeeded: succeeded, silenceMilliseconds: silenceMilliseconds)
+    logger.notice(
+      "UDP recovery attempt; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) count=\(self.recoveryDiagnostics.udpRebindAttempts) submitted=\(succeeded)"
+    )
+    return succeeded
+  }
+
+  private func startRecoveryDiagnostics() {
+    pathMonitor?.cancel()
+    recoveryDiagnostics = HushWireRecoveryDiagnostics()
+    recoveryDiagnostics.record("隧道启动")
+    let runID = recoveryDiagnostics.runID
+    logger.notice("Packet Tunnel starting; run=\(runID.uuidString, privacy: .public)")
+    let monitor = NWPathMonitor()
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self, self.pathMonitor != nil, self.recoveryDiagnostics.runID == runID else {
+        return
+      }
+      let snapshot = HushWireNetworkPathSnapshot(path)
+      if self.recoveryDiagnostics.recordPath(snapshot) {
+        self.logger.notice(
+          "Network path; run=\(runID.uuidString, privacy: .public) state=\(snapshot.description, privacy: .public)"
+        )
+      }
+    }
+    pathMonitor = monitor
+    monitor.start(queue: workQueue)
   }
 
   private func validatedProviderConfiguration() throws -> [String: Any] {
@@ -338,8 +407,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       }
       configurationDeliveryTimeout?.cancel()
       configurationDeliveryTimeout = nil
+      if let preparingConfiguration {
+        guard preparingConfiguration == configuration else {
+          throw ProviderFailure.error(code: 9, description: "正在准备另一份配置，拒绝覆盖。")
+        }
+        if let completionHandler {
+          duplicateConfigurationCompletionHandlers.append(completionHandler)
+        }
+        return
+      }
+      preparingConfiguration = configuration
+      reportConnectionStage("preparing", "已收到配置，正在校验并解析服务器地址（最长 10 秒）")
+      preparingCompletion = completionHandler
+      let generation = runtimeGeneration
+      Self.configurationWorker.execute(
+        timeout: 10,
+        operation: {
+          try HushWireCoreRuntime(configuration: configuration)
+        }
+      ) { [weak self] result in
+        guard let self else { return }
+        self.workQueue.async {
+          guard self.runtimeGeneration == generation, self.awaitingConfiguration else { return }
+          self.preparingConfiguration = nil
+          self.preparingCompletion = nil
+          switch result {
+          case .success(let runtime):
+            self.installPreparedRuntime(
+              runtime, configuration: configuration, completionHandler: completionHandler)
+          case .failure(let error):
+            self.finishFailedConfiguration(error, completionHandler: completionHandler)
+          }
+        }
+      }
+    } catch {
+      finishFailedConfiguration(error, completionHandler: completionHandler)
+    }
+  }
 
-      let runtime = try HushWireCoreRuntime(configuration: configuration)
+  private func installPreparedRuntime(
+    _ runtime: HushWireCoreRuntime, configuration: Data, completionHandler: CallbackBox<Data?>?
+  ) {
+    do {
       let interface = try runtime.interfaceMetadata()
       let routes = try runtime.routes()
       let configurationPlan = try HushWireConfigurationPolicy.plan(
@@ -380,6 +489,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         )
         startMaintenanceTimer()
         scheduleProtectedHandshakeTimeout()
+        reportConnectionStage("authenticating", "正在等待服务器认证握手（最长 15 秒）；尚未安装路由和 DNS")
         logger.info(
           "Protected network policy is waiting for an authenticated preflight handshake before routes or DNS are installed; routePolicy=\(self.networkPolicy.routePolicy.rawValue, privacy: .public)"
         )
@@ -422,15 +532,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     completionHandler: CallbackBox<Data?>?,
     handshakeAlreadyStarted: Bool
   ) {
+    let generation = runtimeGeneration
+    reportConnectionStage("installing", "正在向 macOS 应用隧道路由和 DNS")
     setTunnelNetworkSettings(settings) { [weak self] error in
       guard let self else { return }
       self.workQueue.async {
+        guard self.runtimeGeneration == generation, self.core != nil else { return }
         if let error {
           self.finishFailedConfiguration(error, completionHandler: completionHandler)
           return
         }
         self.awaitingConfiguration = false
         self.running = true
+        self.reportConnectionStage("ready", "隧道网络设置已应用，接口就绪")
+        if HushWireIPv6Policy.current(for: self.networkPolicy.routePolicy) == .blocked {
+          self.recoveryDiagnostics.record("IPv6 默认路由已接管；IPv6 数据包仅丢弃，不转发。断开后恢复系统网络。")
+        }
         self.beginPacketRead()
         self.startMaintenanceTimer()
         if !handshakeAlreadyStarted {
@@ -512,7 +629,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       }
       return value
     }
-    let value: [String: Any] = [
+    var value: [String: Any] = [
       "ok": true,
       "abiVersion": hw_core_abi_version(),
       "coreVersion": String(cString: hw_core_version_string()),
@@ -521,6 +638,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       "configurationInstalled": activeConfiguration != nil,
       "running": running,
       "routePolicy": networkPolicy.routePolicy.rawValue,
+      "ipv6Policy": HushWireIPv6Policy.current(for: networkPolicy.routePolicy).rawValue,
+      "ipv6PolicyActive": running,
+      "ipv6DroppedPackets": packetFamilyFilter.ipv6DroppedPackets,
+      "ipv6DroppedBytes": packetFamilyFilter.ipv6DroppedBytes,
       "dnsServers": networkPolicy.dnsServers,
       "interface": interfaceMetadata?.cidr ?? "",
       "transport": interfaceMetadata?.transport.title ?? "",
@@ -529,6 +650,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       "lastHandshake": lastHandshakeDescription ?? "",
       "peers": peers,
     ]
+    if let encoded = try? JSONEncoder().encode(recoveryDiagnostics),
+      let diagnostics = try? JSONSerialization.jsonObject(with: encoded)
+    {
+      value["recoveryDiagnostics"] = diagnostics
+    }
+    #if os(macOS)
+      value["connectionStage"] = connectionStage
+      value["connectionError"] = connectionError
+    #endif
     return try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
   }
 
@@ -544,40 +674,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     plan: HushWireConfigurationPlan,
     additionalExcludedRoutes: [HushWireIPv4RouteSpec] = []
   ) -> NEPacketTunnelNetworkSettings {
-    let tunnelEndpoint =
-      routes.first { $0.routeKind == .included }?.endpoint.host
-      ?? routes[0].endpoint.host
-    let settings = NEPacketTunnelNetworkSettings(
-      tunnelRemoteAddress: tunnelEndpoint
-    )
-    // Always use a /32 interface mask. This avoids macOS implicitly adding the
-    // wider interface-address subnet as a connected route.
-    let ipv4 = NEIPv4Settings(
-      addresses: [interface.address],
-      subnetMasks: ["255.255.255.255"]
-    )
-    ipv4.includedRoutes = plan.packetTunnelIncludedRoutes.map {
-      NEIPv4Route(destinationAddress: $0.network, subnetMask: $0.subnetMask)
-    }
-    // Direct-route exclusions include configured excluded_ips and any
-    // automatically protected endpoint whose address an included route would
-    // otherwise capture.
-    let excludedRoutes = Array(Set(plan.excludedRoutes + additionalExcludedRoutes)).sorted {
-      if $0.prefixLength != $1.prefixLength { return $0.prefixLength > $1.prefixLength }
-      return $0.network < $1.network
-    }
-    ipv4.excludedRoutes = excludedRoutes.map {
-      NEIPv4Route(destinationAddress: $0.network, subnetMask: $0.subnetMask)
-    }
-    settings.ipv4Settings = ipv4
-    if !plan.dnsServers.isEmpty {
-      let dns = NEDNSSettings(servers: plan.dnsServers)
-      dns.matchDomains = [""]
-      dns.matchDomainsNoSearch = true
-      settings.dnsSettings = dns
-    }
-    settings.mtu = NSNumber(value: interface.mtu)
-    return settings
+    HushWirePacketTunnelSettings.make(
+      interface: interface, routes: routes, plan: plan,
+      additionalExcludedRoutes: additionalExcludedRoutes)
   }
 
   private func beginPacketRead() {
@@ -586,13 +685,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       guard let self else { return }
       self.workQueue.async {
         guard self.running else { return }
-        for (packet, protocolNumber) in zip(packets, protocols)
-        where protocolNumber.int32Value == AF_INET {
+        let hadIPv6Drops = self.packetFamilyFilter.ipv6DroppedPackets > 0
+        for (packet, protocolNumber) in zip(packets, protocols) {
+          guard self.packetFamilyFilter.shouldSubmitToIPv4Core(
+            family: protocolNumber.int32Value, byteCount: packet.count
+          ) else { continue }
           do {
             try self.core?.submitOutboundIP(packet)
           } catch {
             self.logger.error("Core rejected outbound IP packet: \(error.localizedDescription)")
           }
+        }
+        if !hadIPv6Drops, self.packetFamilyFilter.ipv6DroppedPackets > 0 {
+          // Log once per session, never per packet or with destination/payload data.
+          self.logger.notice(
+            "IPv6 packets explicitly dropped: IPv6 forwarding is unsupported; see drop counters in diagnostics"
+          )
         }
         self.beginPacketRead()
       }
@@ -670,21 +778,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   }
 
   private func resolveEndpoint(_ peerName: String, runtime: HushWireCoreRuntime) {
-    endpointResolverQueue.async { [weak self, weak runtime] in
+    let generation = runtimeGeneration
+    Self.endpointWorker.execute(
+      timeout: 8,
+      operation: {
+        try runtime.resolvePeerEndpoint(peerName: peerName)
+      }
+    ) { [weak self, weak runtime] result in
       guard let self, let runtime else { return }
-      do {
-        let endpoint = try runtime.resolvePeerEndpoint(peerName: peerName)
-        self.workQueue.async { [weak self, weak runtime] in
-          guard let self, let runtime else { return }
-          self.applyResolvedEndpoint(endpoint, peerName: peerName, runtime: runtime)
+      self.workQueue.async {
+        guard self.runtimeGeneration == generation, runtime === self.core else {
+          return
         }
-      } catch {
-        let detail = error.localizedDescription
-        self.workQueue.async { [weak self] in
-          guard let self else { return }
+        switch result {
+        case .success(let endpoint):
+          self.applyResolvedEndpoint(endpoint, peerName: peerName, runtime: runtime)
+        case .failure(let error):
           self.endpointRefreshInFlight.remove(peerName)
           self.logger.error(
-            "Could not refresh endpoint for \(peerName, privacy: .public): \(detail, privacy: .public)"
+            "Could not refresh endpoint for \(peerName, privacy: .public): \(error.localizedDescription, privacy: .public)"
           )
         }
       }
@@ -842,6 +954,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     completionHandler: CallbackBox<Error?>
   ) {
     let safeError = sanitizedProviderError(error)
+    #if os(macOS)
+      connectionError = safeError.localizedDescription
+    #endif
+    reportConnectionStage("failed", "启动失败：\(safeError.localizedDescription)")
     logger.error("Packet Tunnel failed to start: \(safeError.localizedDescription)")
     tearDownRuntime()
     completionHandler.call(safeError)
@@ -852,6 +968,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     completionHandler: CallbackBox<Data?>?
   ) {
     let safeError = sanitizedProviderError(error)
+    #if os(macOS)
+      connectionError = safeError.localizedDescription
+    #endif
+    reportConnectionStage("failed", "配置失败：\(safeError.localizedDescription)")
     logger.error("Packet Tunnel configuration failed: \(safeError.localizedDescription)")
     tearDownRuntime()
     completionHandler?.call(response(ok: false, error: safeError.localizedDescription))
@@ -866,6 +986,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   }
 
   private func tearDownRuntime() {
+    runtimeGeneration = UUID()
+    preparingConfiguration = nil
+    let preparingCompletion = preparingCompletion
+    self.preparingCompletion = nil
+    pathMonitor?.cancel()
+    pathMonitor = nil
     configurationDeliveryTimeout?.cancel()
     configurationDeliveryTimeout = nil
     protectedHandshakeTimeout?.cancel()
@@ -892,7 +1018,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     networkPolicy = .hostRoutesOnly
     lastHandshakeDescription = nil
     activeConfiguration = nil
-    let stoppedResponse = response(ok: false, error: "隧道在认证预握手期间停止。")
+    #if os(macOS)
+      // Teardown can finish the pending callback before finishFailedConfiguration.
+      // Preserve the actual failure instead of replacing it with a generic stop.
+      let stoppedResponse = response(ok: false, error: connectionError ?? "隧道在认证预握手期间停止。")
+    #else
+      let stoppedResponse = response(ok: false, error: "隧道在认证预握手期间停止。")
+    #endif
+    preparingCompletion?.call(stoppedResponse)
     pendingCompletion?.call(stoppedResponse)
     let duplicateCompletions = duplicateConfigurationCompletionHandlers
     duplicateConfigurationCompletionHandlers = []

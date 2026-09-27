@@ -23,7 +23,7 @@ enum HushWireRoutePolicy: String, CaseIterable, Identifiable, Sendable {
     case .splitRoutes:
       "按 TOML 中的 IPv4 CIDR 精确分流；不接受默认路由，并自动保护 Peer endpoint。"
     case .fullTunnel:
-      "默认把 IPv4 交给 HushWire；TOML 的 excluded_ips 与真实 endpoint 保持直连。"
+      "IPv4 默认走隧道；IPv6 阻断（尚不支持转发）。IPv4 excluded_ips 与真实 endpoint 保持直连。"
     }
   }
 
@@ -156,7 +156,7 @@ struct HushWireIPv4RouteSpec: Equatable, Hashable, Sendable {
   }
 }
 
-struct HushWireConfigurationSummary: Equatable {
+struct HushWireConfigurationSummary: Equatable, Sendable {
   let interface: String
   let transport: String
   let mtu: UInt16
@@ -248,6 +248,11 @@ enum HushWireConfigurationPolicy {
     networkPolicy: HushWireNetworkPolicy
   ) throws -> HushWireConfigurationPlan {
     let tunnelRouteMetadata = routes.filter { $0.routeKind == .included }
+    // IPv6's minimum link MTU applies to the sink interface too. Never
+    // silently remove IPv6 protection or raise the user's IPv4 MTU instead.
+    if networkPolicy.routePolicy == .fullTunnel, interface.mtu < 1280 {
+      throw HushWireCoreError.operation("全局模式的 IPv6 阻断接口要求 MTU 至少为 1280。")
+    }
     let configuredExclusionMetadata = routes.filter { $0.routeKind == .excluded }
     guard !tunnelRouteMetadata.isEmpty else {
       throw HushWireCoreError.operation("配置没有 Peer 路由。")

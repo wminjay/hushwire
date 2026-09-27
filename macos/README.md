@@ -127,12 +127,41 @@ recovery settings, and installs the peer endpoint as an excluded `/32` when no
 configured exclusion already keeps it direct, so the encrypted transport cannot
 recursively enter its own tunnel. IPv4 DNS
 servers can be entered separately in the app; leaving the field empty preserves
-the system DNS configuration. The app requires an additional confirmation for
-every full-tunnel start, and the provider rejects starts that bypass that
-confirmation. It also completes an authenticated handshake before installing
+the system DNS configuration. From app build 24, the app remembers full-tunnel
+consent for an exact configuration and DNS/route policy (only a SHA-256 digest is
+stored). First use or changed configuration requires confirmation; repeated
+connections and app restarts do not. The provider still requires the approved
+start option. It also completes an authenticated handshake before installing
 the default route or DNS; a 15-second preflight timeout leaves the existing
 network settings untouched. Test this mode on an isolated machine before using
 it for a primary network path.
+
+Starting with app build 23 / extension build 20, full-tunnel mode also captures
+the IPv6 default route and discards IPv6 packets locally (it does **not** forward
+IPv6). The VPN protocol enforces included/excluded routes without enabling
+`includeAllNetworks` or implicit local-network exclusions. IPv4 direct-route
+exceptions remain IPv4-only. This requires MTU >= 1280; lower values produce an
+explicit configuration error rather than silently disabling IPv6 protection.
+Host-only and split modes leave IPv6 untouched. Disconnecting removes the
+provider's settings through the normal Network Extension lifecycle; no persistent
+system IPv6 preference is changed. This is connected-session protection, not an
+always-on kill switch during startup, failure, or after disconnect.
+
+From app build 24, the app compares the enabled extension build with its bundled
+extension automatically. Updates/installations are submitted only after VPN
+state is known and disconnected. Existing connections are not interrupted; the
+connection page shows that the update is deferred until disconnect. macOS
+approval or reboot requirements remain explicit, and new connections are gated
+until a current extension is confirmed. Failed automatic updates do not loop;
+the diagnostics page provides a check/retry action and both version numbers.
+No manual “reactivate extension” step is needed in the ordinary upgrade path.
+
+The connection page reports IPv6 blocking only after the **running extension**
+confirms it. A still-active older extension produces a warning; approve the new
+extension and disconnect/reconnect. Diagnostics include IPv6 drop counters.
+IPv6-only destinations cannot be reached; if the physical network offers only
+IPv6 DNS resolvers, set a reachable IPv4 DNS server in the VPN profile. See
+[`docs/ipv6-blocking.md`](docs/ipv6-blocking.md) for offline and live acceptance.
 
 That same policy supports concise default-with-exceptions profiles through
 `excluded_ips`. The provider installs those CIDRs as Network Extension excluded
