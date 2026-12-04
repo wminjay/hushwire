@@ -25,12 +25,21 @@ final class SystemExtensionController: ObservableObject {
   @Published var installationState: SystemExtensionInstallationState = .installed
   @Published var vpnStatus: NEVPNStatus = .connected
   @Published var isBusy = false
+  @Published var isValidatingConfiguration = false
+  @Published var profiles: [HushWireMacProfile] = []
+  @Published var selectedProfileID: UUID?
   @Published var feedback = HushWireConnectionFeedback()
   @Published var ipv6Status = HushWireIPv6Status()
   @Published var isAwaitingConnectionConsent = false
-  var installedExtensionBuild: String? = "20"
-  var bundledExtensionBuild: String? = "20"
+  @Published var configurationValidationError: String?
+  var installedExtensionBuild: String? = "27"
+  var bundledExtensionBuild: String? = "27"
+  var isInstalledInApplicationsFolder = true
+  var launchAtLogin = false
   var extensionUpdateMessage: String?
+  var extensionIsCurrent: Bool {
+    installationState == .installed && installedExtensionBuild == bundledExtensionBuild
+  }
   var canConnect: Bool { canEditNetworkPolicy }
   @Published var configurationSummary: HushWireConfigurationSummary? = HushWireConfigurationSummary(
     interface: "10.77.60.2/30", transport: "UDP", mtu: 1280, peerCount: 1,
@@ -40,9 +49,45 @@ final class SystemExtensionController: ObservableObject {
   @Published var peerStatuses = [HushWirePeerStatus()]
   @Published var lastHandshake = "example-peer · initiator · 192.0.2.10:27783"
   @Published var providerReady = true
+  @Published var draftName = "东京出口"
   @Published var selectedRoutePolicy = HushWireRoutePolicy.hostRoutesOnly
   @Published var dnsServersText = ""
+  @Published var draftTOML = HushWireMacProfileStore.templateTOML()
+  @Published var hasUnsavedChanges = false
   @Published var activity = "对端连接已恢复。隧道已就绪，系统 DNS 保持不变。"
+
+  init() {
+    let p1 = HushWireMacProfile(
+      name: "东京出口",
+      routePolicy: .splitRoutes,
+      dnsServers: ["1.1.1.1"],
+      endpointSummary: "vpn.example.com:27783",
+      interfaceSummary: "10.77.60.2/30",
+      transport: "UDP"
+    )
+    let p2 = HushWireMacProfile(
+      name: "公司内网",
+      routePolicy: .hostRoutesOnly,
+      dnsServers: [],
+      endpointSummary: "office.example.com:27777",
+      interfaceSummary: "10.77.10.2/24",
+      transport: "TCP"
+    )
+    let p3 = HushWireMacProfile(
+      name: "新加坡全局",
+      routePolicy: .fullTunnel,
+      dnsServers: ["1.1.1.1", "8.8.8.8"],
+      endpointSummary: "sg.example.com:27783",
+      interfaceSummary: "10.77.70.2/24",
+      transport: "UDP"
+    )
+    profiles = [p1, p2, p3]
+    selectedProfileID = p1.id
+  }
+
+  var selectedProfile: HushWireMacProfile? {
+    profiles.first { $0.id == selectedProfileID }
+  }
   var canEditNetworkPolicy: Bool { vpnStatus == .disconnected || vpnStatus == .invalid }
   var isFullTunnelSelected: Bool { selectedRoutePolicy == .fullTunnel }
   var canConfigureDNS: Bool { selectedRoutePolicy.allowsDNS }
@@ -50,15 +95,41 @@ final class SystemExtensionController: ObservableObject {
     !providerReady
       ? "未连接" : peerStatuses.contains(where: \.isStale) ? "已连接（对端失联，正在恢复）" : "已连接（隧道就绪）"
   }
-  func selectRoutePolicy(_ policy: HushWireRoutePolicy) { selectedRoutePolicy = policy }
+  func selectProfile(_ id: UUID, thenConnect: Bool = false) {
+    selectedProfileID = id
+    if let p = selectedProfile {
+      draftName = p.name
+      selectedRoutePolicy = p.routePolicy
+      dnsServersText = p.dnsServers.joined(separator: ", ")
+    }
+  }
+  func switchProfileAndReconnect(_ id: UUID) { selectProfile(id, thenConnect: true) }
+  func updateDNSServersText(_ newValue: String) {
+    dnsServersText = newValue
+    hasUnsavedChanges = true
+  }
+  func updateDraftTOML(_ newValue: String) {
+    draftTOML = newValue
+    hasUnsavedChanges = true
+  }
+  func revertDraftChanges() { hasUnsavedChanges = false }
+  func reportActivity(_ message: String) { activity = message }
   func requestSystemExtensionActivation() {}
   func importConfiguration(from url: URL) {}
-  func saveVPNConfiguration() {}
+  func createProfile(name: String, tomlText: String, completion: @escaping (String?) -> Void) {
+    completion(nil)
+  }
+  func duplicateSelectedProfile() {}
+  func deleteProfile(_ id: UUID) {}
+  func saveVPNConfiguration(thenConnect: Bool = false, thenSwitchTo: UUID? = nil) {
+    hasUnsavedChanges = false
+  }
   func startTunnel() {}
   func requestConnection() {}
   func confirmConnectionConsent() {}
   func cancelConnectionConsent() { isAwaitingConnectionConsent = false }
-  func stopTunnel() {}
+  func stopTunnel(clearingPendingSwitch: Bool = true) {}
+  func setLaunchAtLogin(_ enabled: Bool) { launchAtLogin = enabled }
   func clearConnectionLog() { feedback.clearLog() }
 }
 
@@ -113,31 +184,34 @@ struct Preview {
       }
     }
     if CommandLine.arguments.contains("--empty") {
+      controller.profiles = []
+      controller.selectedProfileID = nil
       controller.configurationSummary = nil
       controller.vpnStatus = .disconnected
       controller.providerReady = false
       controller.peerStatuses = []
-      controller.activity = "请选择网络策略并导入匹配的 TOML；密钥不会写入 VPN 系统偏好。"
+      controller.activity = "导入或新建一个配置即可开始连接；密钥仅保留在本地受限容器中。"
     }
     if page == .configuration {
       controller.vpnStatus = .disconnected
       controller.providerReady = false
       controller.selectedRoutePolicy = .splitRoutes
+      controller.dnsServersText = "1.1.1.1"
       if !CommandLine.arguments.contains("--empty") {
         controller.configurationSummary = HushWireConfigurationSummary(
           interface: "10.77.60.2/30", transport: "UDP", mtu: 1280, peerCount: 1,
           routes: ["10.0.0.0/8", "172.16.0.0/12"], directRoutes: ["192.168.1.0/24"],
           endpoints: ["vpn.example.com:27783"], resolvedEndpoints: ["192.0.2.10:27783"],
-          routePolicy: .splitRoutes, dnsServers: [])
+          routePolicy: .splitRoutes, dnsServers: ["1.1.1.1"])
       }
-      controller.activity = "配置已载入；服务器和路由从 TOML 读取，不展示密钥。"
+      controller.activity = "配置已载入；可直接编辑路由策略、DNS 或 TOML 原文。"
     }
     if page == .diagnostics && !controller.peerStatuses.isEmpty {
       controller.peerStatuses[0].isStale = true
       controller.activity = "对端认证已超时，正在尝试恢复连接。"
     }
-    let width = Double(CommandLine.arguments[2]) ?? 1020
-    let height = Double(CommandLine.arguments[3]) ?? 780
+    let width = Double(CommandLine.arguments[2]) ?? 900
+    let height = Double(CommandLine.arguments[3]) ?? 640
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: width, height: height),
       styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered,
@@ -160,7 +234,7 @@ struct Preview {
     {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
         // Hit the empty trailing region, far to the right of the tab's label/icon.
-        let point = NSPoint(x: 174, y: window.frame.height - CGFloat(122 + index * 44))
+        let point = NSPoint(x: 164, y: window.frame.height - CGFloat(116 + index * 37))
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
           let event = NSEvent.mouseEvent(
             with: type, location: point, modifierFlags: [],
@@ -170,14 +244,52 @@ struct Preview {
         }
       }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+    let delay = CommandLine.arguments.contains(where: { $0.hasPrefix("--click-tab=") }) ? 1.2 : 0.7
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
       let capture = Process()
       capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
       capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), CommandLine.arguments[4]]
-      try! capture.run()
-      capture.waitUntilExit()
-      print("Screenshot status: \(capture.terminationStatus)")
-      exit(capture.terminationStatus)
+      if (try? capture.run()) != nil {
+        capture.waitUntilExit()
+        if capture.terminationStatus == 0 {
+          exit(0)
+        }
+      }
+      // Fallback when screen recording permission is unavailable.
+      guard let contentView = window.contentView else {
+        exit(1)
+      }
+      contentView.layoutSubtreeIfNeeded()
+      let bounds = contentView.bounds
+      let scale: CGFloat = 2
+      guard
+        let rep = NSBitmapImageRep(
+          bitmapDataPlanes: nil,
+          pixelsWide: Int(bounds.width * scale),
+          pixelsHigh: Int(bounds.height * scale),
+          bitsPerSample: 8,
+          samplesPerPixel: 4,
+          hasAlpha: true,
+          isPlanar: false,
+          colorSpaceName: .deviceRGB,
+          bytesPerRow: 0,
+          bitsPerPixel: 0
+        )
+      else {
+        exit(1)
+      }
+      rep.size = bounds.size
+      contentView.cacheDisplay(in: bounds, to: rep)
+      guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        exit(1)
+      }
+      do {
+        try pngData.write(to: URL(fileURLWithPath: CommandLine.arguments[4]))
+        exit(0)
+      } catch {
+        print("Failed to write snapshot: \(error)")
+        exit(1)
+      }
     }
     app.run()
   }

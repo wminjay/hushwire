@@ -54,6 +54,21 @@ final class HushWireClientPolicyTests: XCTestCase {
     XCTAssertFalse(HushWireExtensionUpdatePolicy.isCurrent(installedBuild: "20", bundledBuild: nil))
   }
 
+  func testMultipleProfilesRetainIndependentConsents() throws {
+    let suite = "hushwire.test.multi-consent.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let policy = try HushWireNetworkPolicy(routePolicy: .fullTunnel, dnsServers: ["1.1.1.1"])
+    let digestA = HushWireConnectionConsent.fingerprint(
+      configuration: Data("profile-a".utf8), policy: policy)
+    let digestB = HushWireConnectionConsent.fingerprint(
+      configuration: Data("profile-b".utf8), policy: policy)
+    HushWireConnectionConsent.recordApproval(digestA, in: defaults)
+    HushWireConnectionConsent.recordApproval(digestB, in: defaults)
+    XCTAssertTrue(HushWireConnectionConsent.isApproved(digestA, in: defaults))
+    XCTAssertTrue(HushWireConnectionConsent.isApproved(digestB, in: defaults))
+  }
+
   func testAutomaticUpdateRequiresKnownDisconnectedIdleState() {
     XCTAssertTrue(
       HushWireExtensionUpdatePolicy.shouldAutomaticallyUpdate(
@@ -74,7 +89,7 @@ enum ClientPolicyTestRunner {
   static func main() {
     let suite = HushWireClientPolicyTests.defaultTestSuite
     suite.run()
-    guard let result = suite.testRun, result.executionCount == 5, result.hasSucceeded else {
+    guard let result = suite.testRun, result.executionCount == 6, result.hasSucceeded else {
       exit(1)
     }
   }

@@ -15,7 +15,7 @@ settings:
   base:
     CLANG_ENABLE_MODULES: YES
     CODE_SIGN_STYLE: Automatic
-    CURRENT_PROJECT_VERSION: 4
+    CURRENT_PROJECT_VERSION: 30
     DEVELOPMENT_TEAM: 95Q852BXKJ
     ENABLE_HARDENED_RUNTIME: YES
     MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -36,7 +36,6 @@ targets:
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: SystemExtension/App/HushWire.entitlements
-        CURRENT_PROJECT_VERSION: 24
         INFOPLIST_FILE: SystemExtension/App/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.jamie.HushWire
         PRODUCT_NAME: HushWire
@@ -63,7 +62,6 @@ targets:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: SystemExtension/PacketTunnel/HushWirePacketTunnel.entitlements
-        CURRENT_PROJECT_VERSION: 20
         ENABLE_APP_SANDBOX: YES
         INFOPLIST_FILE: SystemExtension/PacketTunnel/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.jamie.HushWire.PacketTunnel

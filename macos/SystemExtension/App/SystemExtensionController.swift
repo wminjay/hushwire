@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 @preconcurrency import NetworkExtension
+import ServiceManagement
 import SystemExtensions
 
 enum SystemExtensionInstallationState: Equatable {
@@ -41,6 +42,12 @@ struct HushWirePeerStatus: Identifiable, Equatable {
   let isStale: Bool
   let endpointRefreshInFlight: Bool
 
+  private static let byteFormatter: ByteCountFormatter = {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .binary
+    return formatter
+  }()
+
   var lastSeenDescription: String {
     guard let milliseconds = lastSeenMillisecondsAgo else { return "从未收到认证流量" }
     if milliseconds < 1_000 { return "刚刚" }
@@ -48,10 +55,8 @@ struct HushWirePeerStatus: Identifiable, Equatable {
   }
 
   var trafficDescription: String {
-    let formatter = ByteCountFormatter()
-    formatter.countStyle = .binary
-    return "↑ \(formatter.string(fromByteCount: Int64(clamping: txBytes)))  "
-      + "↓ \(formatter.string(fromByteCount: Int64(clamping: rxBytes)))"
+    "↑ \(Self.byteFormatter.string(fromByteCount: Int64(clamping: txBytes)))  "
+      + "↓ \(Self.byteFormatter.string(fromByteCount: Int64(clamping: rxBytes)))"
   }
 
   var healthDescription: String {
@@ -66,21 +71,35 @@ final class SystemExtensionController: NSObject, ObservableObject {
   @Published private(set) var installationState: SystemExtensionInstallationState = .unknown
   @Published private(set) var vpnStatus: NEVPNStatus = .invalid
   @Published private(set) var isBusy = false
+  @Published private(set) var isValidatingConfiguration = false
+  @Published private(set) var profiles: [HushWireMacProfile] = []
+  @Published private(set) var selectedProfileID: UUID?
   @Published private(set) var configurationSummary: HushWireConfigurationSummary?
+  @Published private(set) var configurationValidationError: String?
   @Published private(set) var peerStatuses: [HushWirePeerStatus] = []
   @Published private(set) var lastHandshake = ""
   @Published private(set) var providerReady = false {
     didSet { if !providerReady { ipv6Status = HushWireIPv6Status() } }
   }
   @Published private(set) var ipv6Status = HushWireIPv6Status()
+  @Published var draftName = ""
   @Published private(set) var selectedRoutePolicy = HushWireRoutePolicy.hostRoutesOnly
   @Published var dnsServersText = ""
+  @Published var draftTOML = ""
   @Published private(set) var feedback = HushWireConnectionFeedback()
   @Published private(set) var installedExtensionBuild: String?
   @Published var isAwaitingConnectionConsent = false
-  @Published private(set) var activity = "请选择网络策略并导入匹配的 TOML；密钥不会写入 VPN 系统偏好。" {
+  @Published private(set) var launchAtLogin = false
+  @Published private(set) var activity = "导入或新建一个配置即可开始连接；密钥仅保留在本地受限容器中。" {
     didSet { feedback.record(activity) }
   }
+  let isInstalledInApplicationsFolder = HushWireAppLocationPolicy.isInstalledInApplicationsFolder()
+
+  // Baseline for tracking unsaved changes in the active profile editor.
+  @Published private(set) var savedName = ""
+  @Published private(set) var savedRoutePolicy = HushWireRoutePolicy.hostRoutesOnly
+  @Published private(set) var savedDNSText = ""
+  @Published private(set) var savedTOML = ""
 
   private var manager: NETunnelProviderManager?
   private var statusObserver: NSObjectProtocol?
@@ -94,8 +113,11 @@ final class SystemExtensionController: NSObject, ObservableObject {
   private var activationRequest: OSSystemExtensionRequest?
   private var hasLoadedVPNState = false
   private var automaticExtensionUpdateAttempted = false
+  private var pendingConnectionAfterExtensionActivation = false
+  private var pendingSwitchTargetProfileID: UUID?
   private var extensionCheckTicks = 0
   private var pendingConsentFingerprint: String?
+  private var inspectionGeneration = UUID()
   let bundledExtensionBuild: String? = {
     let url = Bundle.main.bundleURL.appendingPathComponent(
       "Contents/Library/SystemExtensions/\(SystemExtensionConstants.extensionBundleIdentifier).systemextension"
@@ -107,6 +129,8 @@ final class SystemExtensionController: NSObject, ObservableObject {
   private var statusRequestStartedAt: TimeInterval = 0
   private static let validationWorker = HushWireBoundedOperation<HushWireConfigurationSummary>(
     label: "com.jamie.HushWire.connection-validation")
+  private static let inspectionWorker = HushWireBoundedOperation<HushWireMacProfileInspection>(
+    label: "com.jamie.HushWire.profile-inspection")
 
   override init() {
     super.init()
@@ -121,17 +145,28 @@ final class SystemExtensionController: NSObject, ObservableObject {
         self.refreshProviderStatus()
       }
     }
-    refreshSystemExtensionStatus()
-    refreshStagedConfiguration(reportFailure: false)
+    refreshLaunchAtLoginStatus()
+    if isInstalledInApplicationsFolder {
+      refreshSystemExtensionStatus()
+    } else {
+      installationState = .failed("请先将 HushWire.app 移入“应用程序 (/Applications)”文件夹后再打开。")
+      activity = "检测到当前未从“应用程序”文件夹运行；请先移入 /Applications 后重新打开。"
+    }
+    bootstrapProfiles()
     loadSavedConfiguration(reportResult: false)
     let timer = DispatchSource.makeTimerSource(queue: .main)
     timer.schedule(deadline: .now() + 1, repeating: 2)
     timer.setEventHandler { [weak self] in
-      self?.feedback.tick()
-      self?.observeConnectionStatus()
-      self?.refreshProviderStatus()
-      self?.automaticallyUpdateExtensionIfNeeded()
-      self?.refreshPendingExtensionStatusIfNeeded()
+      guard let self else { return }
+      self.feedback.tick()
+      self.observeConnectionStatus()
+      if self.vpnStatus == .connected || self.vpnStatus == .connecting
+        || self.vpnStatus == .reasserting
+      {
+        self.refreshProviderStatus()
+      }
+      self.automaticallyUpdateExtensionIfNeeded()
+      self.refreshPendingExtensionStatusIfNeeded()
     }
     providerPollTimer = timer
     timer.resume()
@@ -143,6 +178,24 @@ final class SystemExtensionController: NSObject, ObservableObject {
     }
     providerPollTimer?.setEventHandler {}
     providerPollTimer?.cancel()
+  }
+
+  var selectedProfile: HushWireMacProfile? {
+    guard let selectedProfileID else { return nil }
+    return profiles.first { $0.id == selectedProfileID }
+  }
+
+  var hasUnsavedChanges: Bool {
+    guard selectedProfileID != nil else { return false }
+    let normalizedDraftName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedSavedName = savedName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedDraftDNS = HushWireNetworkPolicy.parseDNSServers(dnsServersText).joined(
+      separator: ", ")
+    let normalizedSavedDNS = HushWireNetworkPolicy.parseDNSServers(savedDNSText).joined(
+      separator: ", ")
+    return normalizedDraftName != normalizedSavedName
+      || normalizedDraftDNS != normalizedSavedDNS
+      || draftTOML != savedTOML
   }
 
   var vpnStatusTitle: String {
@@ -174,7 +227,46 @@ final class SystemExtensionController: NSObject, ObservableObject {
         installedBuild: installedExtensionBuild, bundledBuild: bundledExtensionBuild)
   }
 
-  var canConnect: Bool { canEditNetworkPolicy && extensionIsCurrent }
+  var canActivateExtensionOnConnect: Bool {
+    switch installationState {
+    case .unknown, .notInstalled, .updateAvailable, .failed:
+      return true
+    case .installed, .requesting, .awaitingApproval, .restartRequired, .uninstalling:
+      return false
+    }
+  }
+
+  var canConnect: Bool {
+    isInstalledInApplicationsFolder && canEditNetworkPolicy
+      && (extensionIsCurrent || canActivateExtensionOnConnect)
+  }
+
+  func refreshLaunchAtLoginStatus() {
+    launchAtLogin = SMAppService.mainApp.status == .enabled
+  }
+
+  func setLaunchAtLogin(_ enabled: Bool) {
+    do {
+      if enabled {
+        try SMAppService.mainApp.register()
+      } else {
+        try SMAppService.mainApp.unregister()
+      }
+      refreshLaunchAtLoginStatus()
+      activity = launchAtLogin ? "已开启登录时自动启动。" : "已关闭登录时自动启动。"
+    } catch {
+      refreshLaunchAtLoginStatus()
+      activity = "更新登录自启设置失败：\(error.localizedDescription)"
+    }
+  }
+
+  var isFullTunnelSelected: Bool {
+    selectedRoutePolicy == .fullTunnel
+  }
+
+  var canConfigureDNS: Bool {
+    selectedRoutePolicy.allowsDNS
+  }
 
   var extensionUpdateMessage: String? {
     switch installationState {
@@ -191,37 +283,510 @@ final class SystemExtensionController: NSObject, ObservableObject {
     }
   }
 
-  private func automaticallyUpdateExtensionIfNeeded() {
-    let needsUpdate = installationState == .updateAvailable || installationState == .notInstalled
-    guard
-      HushWireExtensionUpdatePolicy.shouldAutomaticallyUpdate(
-        needsUpdate: needsUpdate, vpnStateKnown: hasLoadedVPNState,
-        disconnected: manager == nil || manager?.connection.status == .disconnected
-          || manager?.connection.status == .invalid,
-        busy: isBusy || feedback.isConnecting || activationRequest != nil,
-        attempted: automaticExtensionUpdateAttempted)
-    else { return }
-    automaticExtensionUpdateAttempted = true
-    activateBundledExtension()
+  // MARK: - Profile Lifecycle
+
+  private func bootstrapProfiles() {
+    profiles = HushWireMacProfileStore.loadProfiles()
+    if profiles.isEmpty,
+      let migrated = HushWireMacProfileStore.migrateLegacyActiveConfigurationIfNeeded(
+        routePolicy: selectedRoutePolicy,
+        dnsServers: HushWireNetworkPolicy.parseDNSServers(dnsServersText)
+      )
+    {
+      profiles = [migrated]
+    }
+    let initialID =
+      HushWireMacProfileStore.selectedProfileID.flatMap { id in
+        profiles.contains(where: { $0.id == id }) ? id : nil
+      } ?? profiles.first?.id
+    if let initialID, let profile = profiles.first(where: { $0.id == initialID }) {
+      applyProfileToEditor(profile, loadConfigurationFromDisk: true)
+    }
   }
 
-  private func refreshPendingExtensionStatusIfNeeded() {
-    extensionCheckTicks += 1
-    guard extensionCheckTicks % 5 == 0, activationRequest == nil,
-      installationState == .awaitingApproval || installationState == .uninstalling
-    else { return }
-    // Approval can outlive the app process that submitted the original request.
-    refreshSystemExtensionStatus()
+  private func applyProfileToEditor(
+    _ profile: HushWireMacProfile,
+    loadConfigurationFromDisk: Bool
+  ) {
+    selectedProfileID = profile.id
+    HushWireMacProfileStore.selectedProfileID = profile.id
+    draftName = profile.name
+    selectedRoutePolicy = profile.routePolicy
+    dnsServersText = profile.dnsServers.joined(separator: ", ")
+    if loadConfigurationFromDisk {
+      if let data = try? HushWireMacProfileStore.loadConfiguration(for: profile.id),
+        let text = String(data: data, encoding: .utf8)
+      {
+        if let parsedDNS = HushWireTOMLDNS.parse(from: text) {
+          draftTOML = text
+          dnsServersText = parsedDNS.joined(separator: ", ")
+        } else if !profile.dnsServers.isEmpty {
+          draftTOML = HushWireTOMLDNS.updating(text, dnsServers: profile.dnsServers)
+          dnsServersText = profile.dnsServers.joined(separator: ", ")
+        } else {
+          draftTOML = text
+        }
+      } else {
+        draftTOML = ""
+      }
+    }
+    snapshotSavedBaseline()
+    refreshDraftInspectionAsync(reportActivityOnFailure: false)
   }
+
+  func updateDNSServersText(_ newValue: String) {
+    dnsServersText = newValue
+    let servers = HushWireNetworkPolicy.parseDNSServers(newValue)
+    let updatedTOML = HushWireTOMLDNS.updating(draftTOML, dnsServers: servers)
+    if updatedTOML != draftTOML {
+      draftTOML = updatedTOML
+    }
+  }
+
+  func updateDraftTOML(_ newValue: String) {
+    draftTOML = newValue
+    let parsedDNS = HushWireTOMLDNS.parse(from: newValue) ?? []
+    let formattedDNS = parsedDNS.joined(separator: ", ")
+    let currentNormalized = HushWireNetworkPolicy.parseDNSServers(dnsServersText).joined(
+      separator: ", ")
+    if formattedDNS != currentNormalized {
+      dnsServersText = formattedDNS
+    }
+  }
+
+  private func snapshotSavedBaseline() {
+    savedName = draftName
+    savedRoutePolicy = selectedRoutePolicy
+    savedDNSText = dnsServersText
+    savedTOML = draftTOML
+  }
+
+  func selectProfile(_ profileID: UUID, thenConnect: Bool = false) {
+    guard canEditNetworkPolicy else {
+      activity = "请先断开当前隧道，再切换服务器配置。"
+      return
+    }
+    guard let profile = profiles.first(where: { $0.id == profileID }) else { return }
+    if profileID == selectedProfileID {
+      if thenConnect { requestConnection() }
+      return
+    }
+
+    applyProfileToEditor(profile, loadConfigurationFromDisk: true)
+    do {
+      try HushWireMacProfileStore.syncActiveConfiguration(from: profile.id)
+      syncManagerWithCurrentProfile(
+        policy: try HushWireNetworkPolicy(
+          routePolicy: profile.routePolicy,
+          dnsServers: profile.dnsServers
+        ),
+        preferredEndpoint: profile.endpointSummary.isEmpty ? nil : profile.endpointSummary,
+        successMessage: "已切换到配置「\(profile.name)」。",
+        thenConnect: thenConnect
+      )
+    } catch {
+      configurationValidationError = error.localizedDescription
+      activity = "切换配置失败：\(error.localizedDescription)"
+    }
+  }
+
+  func switchProfileAndReconnect(_ profileID: UUID) {
+    guard profileID != selectedProfileID,
+      let target = profiles.first(where: { $0.id == profileID })
+    else { return }
+    if canEditNetworkPolicy {
+      selectProfile(profileID, thenConnect: true)
+      return
+    }
+    pendingSwitchTargetProfileID = profileID
+    activity = "正在断开当前连接并切换到「\(target.name)」…"
+    stopTunnel(clearingPendingSwitch: false)
+  }
+
+  func revertDraftChanges() {
+    guard canEditNetworkPolicy, selectedProfileID != nil else { return }
+    draftName = savedName
+    selectedRoutePolicy = savedRoutePolicy
+    dnsServersText = savedDNSText
+    draftTOML = savedTOML
+    configurationValidationError = nil
+    refreshDraftInspectionAsync(reportActivityOnFailure: false)
+    activity = "已还原未保存的更改。"
+  }
+
+  func reportActivity(_ message: String) {
+    activity = message
+  }
+
+  func importConfiguration(from url: URL) {
+    guard canEditNetworkPolicy else {
+      activity = "请先断开当前隧道，再导入新配置。"
+      return
+    }
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer {
+      if accessed { url.stopAccessingSecurityScopedResource() }
+    }
+
+    do {
+      if let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+        fileSize > HushWireMacProfileInspector.maximumConfigurationSize
+      {
+        throw HushWireCoreError.operation("配置文件超过 1 MiB，已拒绝导入。")
+      }
+      let data = try Data(contentsOf: url)
+      try HushWireMacProfileInspector.validateSize(data)
+      let proposedName = url.deletingPathExtension().lastPathComponent
+      importConfigurationData(data, proposedName: proposedName)
+    } catch {
+      activity = "导入配置失败：\(error.localizedDescription)"
+    }
+  }
+
+  func createProfile(name: String, tomlText: String, completion: @escaping (String?) -> Void) {
+    guard canEditNetworkPolicy else {
+      completion("请先断开当前隧道，再新建配置。")
+      return
+    }
+    let data = Data(tomlText.utf8)
+    do {
+      try HushWireMacProfileInspector.validateSize(data)
+    } catch {
+      completion(error.localizedDescription)
+      return
+    }
+    isBusy = true
+    isValidatingConfiguration = true
+    activity = "正在校验新配置…"
+    let generation = UUID()
+    inspectionGeneration = generation
+    Self.inspectionWorker.execute(timeout: 10) {
+      try HushWireMacProfileInspector.inspectWithInferredPolicy(data)
+    } completion: { [weak self] result in
+      Task { @MainActor in
+        guard let self, self.inspectionGeneration == generation else { return }
+        self.isValidatingConfiguration = false
+        switch result {
+        case .success(let inspection):
+          do {
+            let profile = try HushWireMacProfileStore.addProfile(
+              name: name,
+              configuration: data,
+              summary: inspection.summary
+            )
+            try HushWireMacProfileStore.syncActiveConfiguration(from: profile.id)
+            self.profiles = HushWireMacProfileStore.loadProfiles()
+            self.selectedProfileID = profile.id
+            self.draftName = profile.name
+            self.selectedRoutePolicy = profile.routePolicy
+            self.dnsServersText = profile.dnsServers.joined(separator: ", ")
+            self.draftTOML = tomlText
+            self.snapshotSavedBaseline()
+            self.configurationSummary = inspection.summary
+            self.configurationValidationError = nil
+            self.syncManagerWithCurrentProfile(
+              policy: try HushWireNetworkPolicy(
+                routePolicy: profile.routePolicy,
+                dnsServers: profile.dnsServers
+              ),
+              preferredEndpoint: inspection.summary.resolvedEndpoints.first,
+              successMessage: "配置「\(profile.name)」已创建并同步至系统 VPN（\(profile.routePolicy.title)）。"
+            )
+            completion(nil)
+          } catch {
+            self.isBusy = false
+            self.activity = "创建配置失败：\(error.localizedDescription)"
+            completion(error.localizedDescription)
+          }
+        case .failure(let error):
+          self.isBusy = false
+          self.activity = "配置校验失败：\(error.localizedDescription)"
+          completion(error.localizedDescription)
+        }
+      }
+    }
+  }
+
+  private func importConfigurationData(_ data: Data, proposedName: String) {
+    isBusy = true
+    isValidatingConfiguration = true
+    activity = "正在校验并导入「\(proposedName)」…"
+    let generation = UUID()
+    inspectionGeneration = generation
+    Self.inspectionWorker.execute(timeout: 10) {
+      try HushWireMacProfileInspector.inspectWithInferredPolicy(data)
+    } completion: { [weak self] result in
+      Task { @MainActor in
+        guard let self, self.inspectionGeneration == generation else { return }
+        self.isValidatingConfiguration = false
+        switch result {
+        case .success(let inspection):
+          do {
+            let profile = try HushWireMacProfileStore.addProfile(
+              name: proposedName,
+              configuration: data,
+              summary: inspection.summary
+            )
+            try HushWireMacProfileStore.syncActiveConfiguration(from: profile.id)
+            self.profiles = HushWireMacProfileStore.loadProfiles()
+            self.selectedProfileID = profile.id
+            self.draftName = profile.name
+            self.selectedRoutePolicy = profile.routePolicy
+            self.dnsServersText = profile.dnsServers.joined(separator: ", ")
+            self.draftTOML = String(data: data, encoding: .utf8) ?? ""
+            self.snapshotSavedBaseline()
+            self.configurationSummary = inspection.summary
+            self.configurationValidationError = nil
+            self.syncManagerWithCurrentProfile(
+              policy: try HushWireNetworkPolicy(
+                routePolicy: profile.routePolicy,
+                dnsServers: profile.dnsServers
+              ),
+              preferredEndpoint: inspection.summary.resolvedEndpoints.first,
+              successMessage: "已导入「\(profile.name)」（自动匹配：\(profile.routePolicy.title)）。"
+            )
+          } catch {
+            self.isBusy = false
+            self.activity = "导入配置失败：\(error.localizedDescription)"
+          }
+        case .failure(let error):
+          self.isBusy = false
+          self.activity = "导入配置失败：\(error.localizedDescription)"
+        }
+      }
+    }
+  }
+
+  func duplicateSelectedProfile() {
+    guard canEditNetworkPolicy, let profile = selectedProfile else { return }
+    do {
+      let data = try HushWireMacProfileStore.loadConfiguration(for: profile.id)
+      guard let summary = configurationSummary else {
+        importConfigurationData(data, proposedName: "\(profile.name) 副本")
+        return
+      }
+      let copy = try HushWireMacProfileStore.addProfile(
+        name: "\(profile.name) 副本",
+        configuration: data,
+        summary: summary
+      )
+      try HushWireMacProfileStore.syncActiveConfiguration(from: copy.id)
+      profiles = HushWireMacProfileStore.loadProfiles()
+      applyProfileToEditor(copy, loadConfigurationFromDisk: true)
+      syncManagerWithCurrentProfile(
+        policy: try HushWireNetworkPolicy(
+          routePolicy: copy.routePolicy, dnsServers: copy.dnsServers),
+        preferredEndpoint: summary.resolvedEndpoints.first,
+        successMessage: "已复制为「\(copy.name)」。"
+      )
+    } catch {
+      activity = "复制配置失败：\(error.localizedDescription)"
+    }
+  }
+
+  func deleteProfile(_ profileID: UUID) {
+    guard canEditNetworkPolicy else {
+      activity = "请先断开当前隧道，再删除配置。"
+      return
+    }
+    let deletedName = profiles.first(where: { $0.id == profileID })?.name ?? "配置"
+    do {
+      profiles = try HushWireMacProfileStore.deleteProfile(profileID)
+      if let nextID = HushWireMacProfileStore.selectedProfileID,
+        let nextProfile = profiles.first(where: { $0.id == nextID })
+      {
+        applyProfileToEditor(nextProfile, loadConfigurationFromDisk: true)
+        try HushWireMacProfileStore.syncActiveConfiguration(from: nextProfile.id)
+        syncManagerWithCurrentProfile(
+          policy: try HushWireNetworkPolicy(
+            routePolicy: nextProfile.routePolicy,
+            dnsServers: nextProfile.dnsServers
+          ),
+          preferredEndpoint: nextProfile.endpointSummary.isEmpty
+            ? nil : nextProfile.endpointSummary,
+          successMessage: "已删除「\(deletedName)」，当前激活「\(nextProfile.name)」。"
+        )
+      } else {
+        selectedProfileID = nil
+        draftName = ""
+        selectedRoutePolicy = .hostRoutesOnly
+        dnsServersText = ""
+        draftTOML = ""
+        snapshotSavedBaseline()
+        configurationSummary = nil
+        configurationValidationError = nil
+        activity = "已删除「\(deletedName)」。请导入或新建一个配置。"
+      }
+    } catch {
+      activity = "删除配置失败：\(error.localizedDescription)"
+    }
+  }
+
+  func saveVPNConfiguration(thenConnect: Bool = false, thenSwitchTo targetProfileID: UUID? = nil) {
+    guard canEditNetworkPolicy else { return }
+    guard let currentProfileID = selectedProfileID,
+      var profile = profiles.first(where: { $0.id == currentProfileID })
+    else {
+      activity = "当前没有选中的配置可保存。"
+      return
+    }
+    let parsedDNS = HushWireNetworkPolicy.parseDNSServers(dnsServersText)
+    let syncedTOML = HushWireTOMLDNS.updating(draftTOML, dnsServers: parsedDNS)
+    let data = Data(syncedTOML.utf8)
+    do {
+      try HushWireMacProfileInspector.validateSize(data)
+    } catch {
+      configurationValidationError = error.localizedDescription
+      activity = "无法保存配置：\(error.localizedDescription)"
+      return
+    }
+
+    isBusy = true
+    isValidatingConfiguration = true
+    configurationValidationError = nil
+    activity = "正在校验并保存配置…"
+    let generation = UUID()
+    inspectionGeneration = generation
+    let normalizedName = HushWireMacProfileInspector.normalizedName(draftName)
+
+    Self.inspectionWorker.execute(timeout: 10) {
+      try HushWireMacProfileInspector.inspectWithInferredPolicy(data)
+    } completion: { [weak self] result in
+      Task { @MainActor in
+        guard let self, self.inspectionGeneration == generation else { return }
+        self.isValidatingConfiguration = false
+        switch result {
+        case .success(let inspection):
+          do {
+            let summary = inspection.summary
+            let policy = try HushWireNetworkPolicy(
+              routePolicy: inspection.inferredPolicy,
+              dnsServers: summary.dnsServers
+            )
+            let finalTOML = HushWireTOMLDNS.updating(syncedTOML, dnsServers: summary.dnsServers)
+            let finalData = Data(finalTOML.utf8)
+            profile.name = normalizedName
+            profile.routePolicy = policy.routePolicy
+            profile.dnsServers = policy.dnsServers
+            profile.endpointSummary = summary.endpoints.first ?? ""
+            profile.interfaceSummary = summary.interface
+            profile.transport = summary.transport
+            profile.updatedAt = Date()
+            try HushWireMacProfileStore.updateProfile(profile, configuration: finalData)
+            try HushWireMacProfileStore.syncActiveConfiguration(from: profile.id)
+            self.profiles = HushWireMacProfileStore.loadProfiles()
+            self.draftName = profile.name
+            self.selectedRoutePolicy = policy.routePolicy
+            self.dnsServersText = policy.dnsServers.joined(separator: ", ")
+            self.draftTOML = finalTOML
+            self.snapshotSavedBaseline()
+            self.configurationSummary = summary
+            self.configurationValidationError = nil
+            self.syncManagerWithCurrentProfile(
+              policy: policy,
+              preferredEndpoint: summary.resolvedEndpoints.first,
+              successMessage: "配置「\(profile.name)」已保存（\(policy.routePolicy.title)）。",
+              thenConnect: thenConnect,
+              thenSwitchTo: targetProfileID
+            )
+          } catch {
+            self.isBusy = false
+            self.configurationValidationError = error.localizedDescription
+            self.activity = "保存配置失败：\(error.localizedDescription)"
+          }
+        case .failure(let error):
+          self.isBusy = false
+          self.configurationValidationError = error.localizedDescription
+          self.activity = "配置校验失败：\(error.localizedDescription)"
+        }
+      }
+    }
+  }
+
+  private func refreshDraftInspectionAsync(reportActivityOnFailure: Bool) {
+    let data = Data(draftTOML.utf8)
+    guard !data.isEmpty else {
+      configurationSummary = nil
+      configurationValidationError = nil
+      return
+    }
+
+    isValidatingConfiguration = true
+    let generation = UUID()
+    inspectionGeneration = generation
+    let profileID = selectedProfileID
+    Self.inspectionWorker.execute(timeout: 10) {
+      try HushWireMacProfileInspector.inspectWithInferredPolicy(data)
+    } completion: { [weak self] result in
+      Task { @MainActor in
+        guard let self, self.inspectionGeneration == generation else { return }
+        self.isValidatingConfiguration = false
+        switch result {
+        case .success(let inspection):
+          let summary = inspection.summary
+          self.selectedRoutePolicy = inspection.inferredPolicy
+          self.configurationSummary = summary
+          self.configurationValidationError = nil
+          if let profileID,
+            var profile = self.profiles.first(where: { $0.id == profileID }),
+            profile.endpointSummary.isEmpty || profile.interfaceSummary.isEmpty
+          {
+            profile.endpointSummary = summary.endpoints.first ?? ""
+            profile.interfaceSummary = summary.interface
+            profile.transport = summary.transport
+            try? HushWireMacProfileStore.updateProfile(profile)
+            self.profiles = HushWireMacProfileStore.loadProfiles()
+          }
+        case .failure(let error):
+          self.configurationValidationError = error.localizedDescription
+          if reportActivityOnFailure {
+            self.activity = "配置校验失败：\(error.localizedDescription)"
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - Connection & Consent
 
   func requestConnection() {
     guard canConnect else { return }
+    if !extensionIsCurrent {
+      pendingConnectionAfterExtensionActivation = true
+      requestSystemExtensionActivation()
+      return
+    }
+    if hasUnsavedChanges {
+      saveVPNConfiguration(thenConnect: true)
+      return
+    }
+    proceedToConnectionAfterSave()
+  }
+
+  private func proceedToConnectionAfterSave(alreadySyncedManager: Bool = false) {
+    guard isInstalledInApplicationsFolder && canEditNetworkPolicy && extensionIsCurrent else {
+      return
+    }
     do {
       let policy = try currentNetworkPolicy()
+      let configuration = try HushWireConfigurationStore.load()
+      if !alreadySyncedManager {
+        if manager == nil {
+          saveVPNConfiguration(thenConnect: true)
+          return
+        }
+        if let manager,
+          let savedPolicy = try? Self.networkPolicy(from: manager),
+          savedPolicy != policy
+        {
+          saveVPNConfiguration(thenConnect: true)
+          return
+        }
+      }
       let fingerprint = HushWireConnectionConsent.fingerprint(
-        configuration: try HushWireConfigurationStore.load(), policy: policy)
+        configuration: configuration, policy: policy)
       if policy.routePolicy == .fullTunnel,
-        UserDefaults.standard.string(forKey: HushWireConnectionConsent.defaultsKey) != fingerprint
+        !HushWireConnectionConsent.isApproved(fingerprint)
       {
         pendingConsentFingerprint = fingerprint
         isAwaitingConnectionConsent = true
@@ -241,14 +806,16 @@ final class SystemExtensionController: NSObject, ObservableObject {
   func confirmConnectionConsent() {
     let expected = pendingConsentFingerprint
     cancelConnectionConsent()
-    guard canConnect else { return }
+    guard isInstalledInApplicationsFolder && canEditNetworkPolicy && extensionIsCurrent else {
+      return
+    }
     do {
       let fingerprint = HushWireConnectionConsent.fingerprint(
         configuration: try HushWireConfigurationStore.load(), policy: try currentNetworkPolicy())
       guard fingerprint == expected else {
         throw HushWireCoreError.operation("配置已变化，请重新点击连接并确认。")
       }
-      UserDefaults.standard.set(fingerprint, forKey: HushWireConnectionConsent.defaultsKey)
+      HushWireConnectionConsent.recordApproval(fingerprint)
       startTunnel()
     } catch { feedback.fail(error.localizedDescription, replacingGenericFailure: true) }
   }
@@ -256,14 +823,174 @@ final class SystemExtensionController: NSObject, ObservableObject {
   private func validateConnectionConsent(_ data: Data, policy: HushWireNetworkPolicy) throws {
     guard policy.routePolicy == .fullTunnel else { return }
     guard
-      UserDefaults.standard.string(forKey: HushWireConnectionConsent.defaultsKey)
-        == HushWireConnectionConsent.fingerprint(configuration: data, policy: policy)
+      HushWireConnectionConsent.isApproved(
+        HushWireConnectionConsent.fingerprint(configuration: data, policy: policy))
     else {
       throw HushWireCoreError.operation("当前配置尚未获准使用全局隧道，请重新点击连接并确认。")
     }
   }
 
   func clearConnectionLog() { feedback.clearLog() }
+
+  func startTunnel() {
+    guard canEditNetworkPolicy && extensionIsCurrent else { return }
+    feedback.begin()
+    connectionGeneration = UUID()
+    let generation = connectionGeneration
+    guard let manager else {
+      feedback.fail("请先导入或保存配置，再发起连接。")
+      return
+    }
+    isBusy = true
+    do {
+      let selectedPolicy = try currentNetworkPolicy()
+      let savedPolicy = try Self.networkPolicy(from: manager)
+      guard let tunnelProtocol = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+        throw HushWireCoreError.operation("VPN 协议配置不可用，请重新保存配置。")
+      }
+      try HushWireRoutingProtection.validate(
+        tunnelProtocol, routePolicy: selectedPolicy.routePolicy)
+      guard savedPolicy == selectedPolicy else {
+        throw HushWireCoreError.operation("网络策略或 DNS 尚未同步，请先保存配置。")
+      }
+      let configuration = try HushWireConfigurationStore.load()
+      try validateConnectionConsent(configuration, policy: selectedPolicy)
+      Self.validationWorker.execute(
+        timeout: 10,
+        operation: {
+          try HushWireConfigurationPolicy.inspect(configuration, networkPolicy: selectedPolicy)
+        }
+      ) { [weak self] result in
+        Task { @MainActor in
+          guard let self, self.connectionGeneration == generation else { return }
+          self.isBusy = false
+          switch result {
+          case .success(let summary):
+            self.configurationSummary = summary
+            self.configurationValidationError = nil
+            self.submitTunnelStart(manager: manager, policy: selectedPolicy)
+          case .failure(let error):
+            self.feedback.fail("配置校验失败：\(error.localizedDescription)")
+          }
+        }
+      }
+    } catch {
+      isBusy = false
+      feedback.fail("启动请求失败：\(error.localizedDescription)")
+    }
+  }
+
+  private func submitTunnelStart(manager: NETunnelProviderManager, policy: HushWireNetworkPolicy) {
+    do {
+      try validateConnectionConsent(HushWireConfigurationStore.load(), policy: policy)
+      guard let session = manager.connection as? NETunnelProviderSession else {
+        throw HushWireCoreError.operation("VPN profile 不是 Packet Tunnel session。")
+      }
+      providerReady = false
+      configurationDeliveryInFlight = false
+      awaitingExternalConfigurationConfirmation = false
+      stopRequestedByThisController = false
+      releaseConfigurationDeliveryLeadership()
+      providerStatusEpoch &+= 1
+      let startOptions: [String: NSObject]? =
+        policy.routePolicy == .fullTunnel
+        ? [HushWireNetworkPolicy.fullTunnelApprovalOptionKey: NSNumber(value: true)]
+        : nil
+      feedback.advance(.starting)
+      try session.startTunnel(options: startOptions)
+      activity = "扩展正在启动；连接后将通过私有消息通道传递配置。"
+      observeConnectionStatus()
+    } catch {
+      feedback.fail("启动请求失败：\(error.localizedDescription)")
+    }
+  }
+
+  func stopTunnel(clearingPendingSwitch: Bool = true) {
+    pendingConnectionAfterExtensionActivation = false
+    if clearingPendingSwitch {
+      pendingSwitchTargetProfileID = nil
+    }
+    connectionGeneration = UUID()
+    feedback.cancel()
+    isBusy = false
+    statusRequestID = nil
+    guard let manager else { return }
+    stopRequestedByThisController = true
+    manager.connection.stopVPNTunnel()
+    providerReady = false
+    configurationDeliveryInFlight = false
+    awaitingExternalConfigurationConfirmation = false
+    providerStatusEpoch &+= 1
+    activity = "已请求 macOS 停止 Packet Tunnel。"
+    observeConnectionStatus()
+  }
+
+  // MARK: - System Extension Activation
+
+  private func automaticallyUpdateExtensionIfNeeded() {
+    guard isInstalledInApplicationsFolder else { return }
+    let needsUpdate = installationState == .updateAvailable || installationState == .notInstalled
+    guard
+      HushWireExtensionUpdatePolicy.shouldAutomaticallyUpdate(
+        needsUpdate: needsUpdate, vpnStateKnown: hasLoadedVPNState,
+        disconnected: manager == nil || manager?.connection.status == .disconnected
+          || manager?.connection.status == .invalid,
+        busy: isBusy || feedback.isConnecting || activationRequest != nil,
+        attempted: automaticExtensionUpdateAttempted)
+    else { return }
+    automaticExtensionUpdateAttempted = true
+    activateBundledExtension()
+  }
+
+  private func refreshPendingExtensionStatusIfNeeded() {
+    guard isInstalledInApplicationsFolder else { return }
+    extensionCheckTicks += 1
+    guard extensionCheckTicks % 5 == 0, activationRequest == nil,
+      installationState == .awaitingApproval || installationState == .uninstalling
+    else { return }
+    refreshSystemExtensionStatus()
+  }
+
+  func requestSystemExtensionActivation() {
+    guard isInstalledInApplicationsFolder else {
+      activity = "请先将 HushWire.app 移入“应用程序 (/Applications)”文件夹后再打开。"
+      return
+    }
+    guard canEditNetworkPolicy, activationRequest == nil else { return }
+    guard installationState != .restartRequired else {
+      activity = "请先重新启动 Mac，完成 macOS 已安排的扩展更新。"
+      return
+    }
+    automaticExtensionUpdateAttempted = false
+    refreshSystemExtensionStatus()
+  }
+
+  private func activateBundledExtension() {
+    isBusy = true
+    installationState = .requesting
+    activity = "正在请求 macOS 激活 \(SystemExtensionConstants.extensionBundleIdentifier)…"
+
+    let request = OSSystemExtensionRequest.activationRequest(
+      forExtensionWithIdentifier: SystemExtensionConstants.extensionBundleIdentifier,
+      queue: .main
+    )
+    request.delegate = self
+    activationRequest = request
+    OSSystemExtensionManager.shared.submitRequest(request)
+  }
+
+  private func refreshSystemExtensionStatus() {
+    guard propertiesRequest == nil else { return }
+    let request = OSSystemExtensionRequest.propertiesRequest(
+      forExtensionWithIdentifier: SystemExtensionConstants.extensionBundleIdentifier,
+      queue: .main
+    )
+    propertiesRequest = request
+    request.delegate = self
+    OSSystemExtensionManager.shared.submitRequest(request)
+  }
+
+  // MARK: - Provider Observation & Messaging
 
   private func observeConnectionStatus() {
     guard let manager else { return }
@@ -303,6 +1030,10 @@ final class SystemExtensionController: NSObject, ObservableObject {
         fetchDisconnectError(replacingGenericFailure: !hadSpecificFailure)
       }
       stopRequestedByThisController = false
+      if let targetProfileID = pendingSwitchTargetProfileID {
+        pendingSwitchTargetProfileID = nil
+        selectProfile(targetProfileID, thenConnect: true)
+      }
     default: break
     }
   }
@@ -329,214 +1060,6 @@ final class SystemExtensionController: NSObject, ObservableObject {
         }
       }
     }
-  }
-
-  var isFullTunnelSelected: Bool {
-    selectedRoutePolicy == .fullTunnel
-  }
-
-  var canConfigureDNS: Bool {
-    selectedRoutePolicy.allowsDNS
-  }
-
-  func selectRoutePolicy(_ routePolicy: HushWireRoutePolicy) {
-    guard canEditNetworkPolicy else {
-      activity = "请先断开当前隧道，再修改网络策略。"
-      return
-    }
-    selectedRoutePolicy = routePolicy
-    if routePolicy == .hostRoutesOnly {
-      dnsServersText = ""
-    }
-    refreshStagedConfiguration(reportFailure: true)
-    if configurationSummary == nil {
-      switch routePolicy {
-      case .hostRoutesOnly:
-        activity = "已选择 /32 主机路由；请导入只包含 /32 allowed_ips 的配置。"
-      case .splitRoutes:
-        activity = "已选择自定义分流；请导入单 Peer、最多 256 条非默认 IPv4 CIDR。"
-      case .fullTunnel:
-        activity = "已选择默认走隧道；请使用单 Peer、0.0.0.0/0，可用 excluded_ips 添加直连例外。"
-      }
-    }
-  }
-
-  func requestSystemExtensionActivation() {
-    guard canEditNetworkPolicy, activationRequest == nil else { return }
-    guard installationState != .restartRequired else {
-      activity = "请先重新启动 Mac，完成 macOS 已安排的扩展更新。"
-      return
-    }
-    automaticExtensionUpdateAttempted = false
-    refreshSystemExtensionStatus()
-  }
-
-  private func activateBundledExtension() {
-    isBusy = true
-    installationState = .requesting
-    activity = "正在请求 macOS 激活 \(SystemExtensionConstants.extensionBundleIdentifier)…"
-
-    let request = OSSystemExtensionRequest.activationRequest(
-      forExtensionWithIdentifier: SystemExtensionConstants.extensionBundleIdentifier,
-      queue: .main
-    )
-    request.delegate = self
-    activationRequest = request
-    OSSystemExtensionManager.shared.submitRequest(request)
-  }
-
-  private func refreshSystemExtensionStatus() {
-    guard propertiesRequest == nil else { return }
-    let request = OSSystemExtensionRequest.propertiesRequest(
-      forExtensionWithIdentifier: SystemExtensionConstants.extensionBundleIdentifier,
-      queue: .main
-    )
-    propertiesRequest = request
-    request.delegate = self
-    OSSystemExtensionManager.shared.submitRequest(request)
-  }
-
-  func importConfiguration(from url: URL) {
-    guard !isBusy else { return }
-    isBusy = true
-    activity = "正在读取并验证配置…"
-    let accessed = url.startAccessingSecurityScopedResource()
-    defer {
-      if accessed { url.stopAccessingSecurityScopedResource() }
-    }
-
-    do {
-      let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-      guard data.count <= 1_048_576 else {
-        throw HushWireCoreError.operation("配置文件超过 1 MiB，已拒绝导入。")
-      }
-      let summary = try inspectConfiguration(data)
-      try HushWireConfigurationStore.install(data)
-      configurationSummary = summary
-      activity = "配置已验证并保存到受限 App Group 文件；正在更新 VPN 配置引用…"
-      loadSavedConfiguration(reportResult: true, createIfMissing: true)
-    } catch {
-      isBusy = false
-      activity = "导入配置失败：\(error.localizedDescription)"
-    }
-  }
-
-  func saveVPNConfiguration() {
-    guard !isBusy else { return }
-    do {
-      configurationSummary = try inspectConfiguration(HushWireConfigurationStore.load())
-    } catch {
-      activity = "无法保存 VPN 配置：\(error.localizedDescription)"
-      return
-    }
-    isBusy = true
-    activity = "正在保存由 macOS 管理的 Packet Tunnel 配置…"
-    loadSavedConfiguration(reportResult: true, createIfMissing: true)
-  }
-
-  func startTunnel() {
-    guard canConnect else { return }
-    feedback.begin()
-    connectionGeneration = UUID()
-    let generation = connectionGeneration
-    guard let manager else {
-      feedback.fail("请先在配置页保存 VPN 配置，再连接。")
-      return
-    }
-    isBusy = true
-    do {
-      let selectedPolicy = try currentNetworkPolicy()
-      let savedPolicy = try Self.networkPolicy(from: manager)
-      guard let tunnelProtocol = manager.protocolConfiguration as? NETunnelProviderProtocol else {
-        throw HushWireCoreError.operation("VPN 协议配置不可用，请重新保存 VPN 配置。")
-      }
-      try HushWireRoutingProtection.validate(
-        tunnelProtocol, routePolicy: selectedPolicy.routePolicy)
-      guard savedPolicy == selectedPolicy else {
-        throw HushWireCoreError.operation("网络策略或 DNS 已改变，请先保存 VPN 配置。")
-      }
-      let configuration = try HushWireConfigurationStore.load()
-      try validateConnectionConsent(configuration, policy: selectedPolicy)
-      // DNS resolution can block. Do not freeze the UI after the confirmation dialog.
-      Self.validationWorker.execute(
-        timeout: 10,
-        operation: {
-          try HushWireConfigurationPolicy.inspect(configuration, networkPolicy: selectedPolicy)
-        }
-      ) { [weak self] result in
-        Task { @MainActor in
-          guard let self, self.connectionGeneration == generation else { return }
-          self.isBusy = false
-          switch result {
-          case .success(let summary):
-            self.configurationSummary = summary
-            self.submitTunnelStart(manager: manager, policy: selectedPolicy)
-          case .failure(let error):
-            self.feedback.fail("配置校验失败：\(error.localizedDescription)")
-          }
-        }
-      }
-    } catch {
-      isBusy = false
-      feedback.fail("启动请求失败：\(error.localizedDescription)")
-    }
-  }
-
-  private func submitTunnelStart(manager: NETunnelProviderManager, policy: HushWireNetworkPolicy) {
-    do {
-      try validateConnectionConsent(HushWireConfigurationStore.load(), policy: policy)
-      guard let session = manager.connection as? NETunnelProviderSession else {
-        throw HushWireCoreError.operation("VPN profile 不是 Packet Tunnel session。")
-      }
-      providerReady = false
-      configurationDeliveryInFlight = false
-      awaitingExternalConfigurationConfirmation = false
-      stopRequestedByThisController = false
-      releaseConfigurationDeliveryLeadership()
-      providerStatusEpoch &+= 1
-      let startOptions: [String: NSObject]? =
-        policy.routePolicy == .fullTunnel
-        ? [HushWireNetworkPolicy.fullTunnelApprovalOptionKey: NSNumber(value: true)]
-        : nil
-      feedback.advance(.starting)
-      try session.startTunnel(options: startOptions)
-      activity = "扩展正在启动；连接后将通过私有消息通道传递配置。"
-      observeConnectionStatus()
-    } catch {
-      feedback.fail("启动请求失败：\(error.localizedDescription)")
-    }
-  }
-
-  func stopTunnel() {
-    connectionGeneration = UUID()
-    feedback.cancel()
-    isBusy = false
-    statusRequestID = nil
-    guard let manager else { return }
-    stopRequestedByThisController = true
-    manager.connection.stopVPNTunnel()
-    providerReady = false
-    configurationDeliveryInFlight = false
-    awaitingExternalConfigurationConfirmation = false
-    providerStatusEpoch &+= 1
-    activity = "已请求 macOS 停止 Packet Tunnel；停止不再调用管理员提权脚本。"
-    observeConnectionStatus()
-  }
-
-  private func refreshStagedConfiguration(reportFailure: Bool) {
-    guard HushWireConfigurationStore.exists() else { return }
-    do {
-      configurationSummary = try inspectConfiguration(HushWireConfigurationStore.load())
-    } catch {
-      configurationSummary = nil
-      if reportFailure {
-        activity = "已保存配置无效：\(error.localizedDescription)"
-      }
-    }
-  }
-
-  private func inspectConfiguration(_ data: Data) throws -> HushWireConfigurationSummary {
-    try HushWireConfigurationPolicy.inspect(data, networkPolicy: currentNetworkPolicy())
   }
 
   private func currentNetworkPolicy() throws -> HushWireNetworkPolicy {
@@ -586,7 +1109,6 @@ final class SystemExtensionController: NSObject, ObservableObject {
       }
     } catch {
       statusRequestID = nil
-      // Observability only: never stop a shared session because polling failed.
       feedback.record("读取扩展状态失败：\(error.localizedDescription)")
     }
   }
@@ -715,10 +1237,6 @@ final class SystemExtensionController: NSObject, ObservableObject {
             self.refreshProviderStatus()
             return
           }
-          // Any status request issued before this acknowledgement describes
-          // the pre-configuration provider state. Invalidate those callbacks
-          // before marking the provider ready so a late `awaitingConfiguration`
-          // response cannot trigger a duplicate install and stop the tunnel.
           self.providerStatusEpoch &+= 1
           self.providerReady = true
           self.feedback.ready()
@@ -748,7 +1266,7 @@ final class SystemExtensionController: NSObject, ObservableObject {
         detail = "自定义分流已就绪：\(summary.routes.count) 条路由；DNS：\(summary.dnsDescription)。"
       case .fullTunnel:
         detail =
-          "默认隧道已就绪：\(summary.directRoutes.count) 条 IPv4 直连例外；DNS：\(summary.dnsDescription)。IPv6 状态以扩展实时回报为准。"
+          "默认隧道已就绪：\(summary.directRoutes.count) 条 IPv4 直连例外；DNS：\(summary.dnsDescription)。"
       }
     } else {
       detail = "隧道已就绪。"
@@ -808,10 +1326,9 @@ final class SystemExtensionController: NSObject, ObservableObject {
     return 0
   }
 
-  private func loadSavedConfiguration(
-    reportResult: Bool,
-    createIfMissing: Bool = false
-  ) {
+  // MARK: - NETunnelProviderManager Synchronization
+
+  private func loadSavedConfiguration(reportResult: Bool) {
     NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
       Task { @MainActor in
         guard let self else { return }
@@ -831,78 +1348,82 @@ final class SystemExtensionController: NSObject, ObservableObject {
         if let existing {
           self.manager = existing
           self.vpnStatus = existing.connection.status
-          if createIfMissing {
-            self.configureAndSave(existing)
-          } else {
+          // Only restore policy from system manager if we had no profile metadata yet.
+          if self.profiles.isEmpty {
             self.restoreNetworkPolicy(from: existing, reportFailure: reportResult)
-            self.refreshStagedConfiguration(reportFailure: reportResult)
-            self.isBusy = false
-            if reportResult {
-              self.activity = "VPN 配置已存在，并已重新载入系统状态。"
-            } else if self.vpnStatus == .connected || self.vpnStatus == .reasserting {
-              self.activity = "已从 macOS 恢复现有连接；正在读取实时会话。"
+            if let migrated = HushWireMacProfileStore.migrateLegacyActiveConfigurationIfNeeded(
+              routePolicy: self.selectedRoutePolicy,
+              dnsServers: HushWireNetworkPolicy.parseDNSServers(self.dnsServersText)
+            ) {
+              self.profiles = [migrated]
+              self.applyProfileToEditor(migrated, loadConfigurationFromDisk: true)
             }
           }
-          return
-        }
-
-        guard createIfMissing else {
           self.isBusy = false
-          return
+          if self.vpnStatus == .connected || self.vpnStatus == .reasserting {
+            self.activity = "已从 macOS 恢复现有连接；正在读取实时会话。"
+            self.refreshProviderStatus()
+          }
+        } else {
+          self.isBusy = false
         }
-        self.configureAndSave(NETunnelProviderManager())
       }
     }
   }
 
-  private func configureAndSave(_ manager: NETunnelProviderManager) {
-    let networkPolicy: HushWireNetworkPolicy
-    do {
-      networkPolicy = try currentNetworkPolicy()
-      configurationSummary = try HushWireConfigurationPolicy.inspect(
-        HushWireConfigurationStore.load(),
-        networkPolicy: networkPolicy
-      )
-    } catch {
-      isBusy = false
-      activity = "保存 VPN 配置失败：\(error.localizedDescription)"
-      return
-    }
-    let tunnelProtocol = NETunnelProviderProtocol()
-    tunnelProtocol.providerBundleIdentifier = SystemExtensionConstants.extensionBundleIdentifier
-    tunnelProtocol.serverAddress =
-      configurationSummary?.resolvedEndpoints.first
-      ?? SystemExtensionConstants.serverAddress
-    // Make included/excluded route intent deterministic even when the current
-    // LAN has an overlapping route. The endpoint and explicit direct routes
-    // are scoped to the physical interface by Network Extension.
-    HushWireRoutingProtection.apply(to: tunnelProtocol)
-    tunnelProtocol.providerConfiguration = networkPolicy.addingProviderConfiguration(to: [
-      "schemaVersion": 4,
-      "configurationStorage": HushWireConfigurationStore.providerStorageKind,
-    ])
-    manager.localizedDescription = SystemExtensionConstants.profileDescription
-    manager.protocolConfiguration = tunnelProtocol
-    manager.isEnabled = true
-
-    manager.saveToPreferences { [weak self, weak manager] error in
+  private func syncManagerWithCurrentProfile(
+    policy: HushWireNetworkPolicy,
+    preferredEndpoint: String?,
+    successMessage: String,
+    thenConnect: Bool = false,
+    thenSwitchTo targetProfileID: UUID? = nil
+  ) {
+    isBusy = true
+    NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
       Task { @MainActor in
         guard let self else { return }
         if let error {
           self.isBusy = false
-          self.activity = "保存 VPN 配置失败：\(error.localizedDescription)"
+          self.activity = "读取系统 VPN 配置失败：\(error.localizedDescription)"
           return
         }
-        self.manager = manager
-        self.isBusy = false
-        self.vpnStatus = manager?.connection.status ?? .invalid
-        switch networkPolicy.routePolicy {
-        case .hostRoutesOnly:
-          self.activity = "VPN 配置已保存为 /32 主机路由；默认路由与 DNS 不会修改。"
-        case .splitRoutes:
-          self.activity = "VPN 配置已保存为自定义分流；连接前会先完成认证预握手。"
-        case .fullTunnel:
-          self.activity = "VPN 配置已保存为默认走隧道；首次或配置变化时确认，之后可直接连接。"
+        let targetManager =
+          managers?.first { manager in
+            (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+              .providerBundleIdentifier == SystemExtensionConstants.extensionBundleIdentifier
+          } ?? NETunnelProviderManager()
+        self.hasLoadedVPNState = true
+
+        let tunnelProtocol = NETunnelProviderProtocol()
+        tunnelProtocol.providerBundleIdentifier =
+          SystemExtensionConstants.extensionBundleIdentifier
+        tunnelProtocol.serverAddress = preferredEndpoint ?? SystemExtensionConstants.serverAddress
+        HushWireRoutingProtection.apply(to: tunnelProtocol)
+        tunnelProtocol.providerConfiguration = policy.addingProviderConfiguration(to: [
+          "schemaVersion": 4,
+          "configurationStorage": HushWireConfigurationStore.providerStorageKind,
+        ])
+        targetManager.localizedDescription = SystemExtensionConstants.profileDescription
+        targetManager.protocolConfiguration = tunnelProtocol
+        targetManager.isEnabled = true
+
+        targetManager.saveToPreferences { [weak self, weak targetManager] saveError in
+          Task { @MainActor in
+            guard let self else { return }
+            self.isBusy = false
+            if let saveError {
+              self.activity = "保存 VPN 配置失败：\(saveError.localizedDescription)"
+              return
+            }
+            self.manager = targetManager
+            self.vpnStatus = targetManager?.connection.status ?? .invalid
+            self.activity = successMessage
+            if let targetProfileID {
+              self.selectProfile(targetProfileID)
+            } else if thenConnect {
+              self.proceedToConnectionAfterSave(alreadySyncedManager: true)
+            }
+          }
         }
       }
     }
@@ -1016,6 +1537,13 @@ extension SystemExtensionController: OSSystemExtensionRequestDelegate {
         installedBuild: installedExtensionBuild, bundledBuild: bundledExtensionBuild)
       {
         installationState = .installed
+        if pendingConnectionAfterExtensionActivation {
+          pendingConnectionAfterExtensionActivation = false
+          if canEditNetworkPolicy && selectedProfileID != nil {
+            requestConnection()
+          }
+          return
+        }
       } else if !enabled.isEmpty {
         installationState = .updateAvailable
       } else if properties.contains(where: { $0.isUninstalling }) {
