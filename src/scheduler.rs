@@ -141,7 +141,12 @@ impl EngineScheduler {
             let Some(policy) = peer.recovery else {
                 continue;
             };
-            if !self.last_sent.contains_key(&peer.name) || !engine.has_active_session(&peer.name) {
+            // Recovery invalidates the old session before starting a new
+            // handshake. During a prolonged outage that handshake can fail
+            // too, so an active session must not be required for subsequent
+            // attempts. Retained authenticated last_seen plus last_attempt
+            // keep retries bounded and exclude peers that never connected.
+            if !self.last_sent.contains_key(&peer.name) {
                 continue;
             }
             let Some(last_seen) = snapshot.get(&peer.name).and_then(|stats| stats.last_seen) else {
@@ -300,6 +305,266 @@ fn keepalive_should_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    use crate::config::{InterfaceConfig, PeerConfig};
+    use crate::engine::EngineAction;
+
+    fn recovery_pair() -> (Config, Engine, Engine) {
+        let client_key = [0x71; 32];
+        let server_key = [0x72; 32];
+        let client_config = Config {
+            interface: InterfaceConfig {
+                name: "recovery-client".into(),
+                address: "10.77.99.2/30".parse().unwrap(),
+                listen: "127.0.0.1:32002".parse().unwrap(),
+                transport: TransportConfig::Udp,
+                mtu: 1280,
+                private_key: STANDARD.encode(client_key),
+            },
+            gateway: None,
+            peer: vec![PeerConfig {
+                name: "server".into(),
+                endpoint: "127.0.0.1:32001".parse().unwrap(),
+                allowed_ips: vec!["10.77.99.1/32".parse().unwrap()],
+                excluded_ips: vec![],
+                psk: STANDARD.encode([0x73; 32]),
+                public_key: STANDARD
+                    .encode(PublicKey::from(&StaticSecret::from(server_key)).as_bytes()),
+                persistent_keepalive: 5,
+                udp_rebind_after: 20,
+                session_timeout: None,
+            }],
+        };
+        let mut server_config = client_config.clone();
+        server_config.interface.private_key = STANDARD.encode(server_key);
+        server_config.interface.address = "10.77.99.1/30".parse().unwrap();
+        server_config.interface.listen = "127.0.0.1:32001".parse().unwrap();
+        server_config.peer[0].name = "client".into();
+        server_config.peer[0].endpoint = "0.0.0.0:0".parse().unwrap();
+        server_config.peer[0].allowed_ips = vec!["10.77.99.2/32".parse().unwrap()];
+        server_config.peer[0].public_key =
+            STANDARD.encode(PublicKey::from(&StaticSecret::from(client_key)).as_bytes());
+        let client = Engine::new(&client_config).unwrap();
+        let server = Engine::new(&server_config).unwrap();
+        (client_config, client, server)
+    }
+
+    /// Deliver a real Noise exchange in memory. No DNS, sockets, routes or
+    /// sleeping are involved; the caller can drop outputs to model an outage.
+    fn exchange(client: &Engine, server: &Engine, output: EngineOutput, now: Instant) {
+        let client_address: SocketAddr = "127.0.0.1:32002".parse().unwrap();
+        let server_address: SocketAddr = "127.0.0.1:32001".parse().unwrap();
+        let mut pending = VecDeque::from([(true, output)]);
+        let mut deliveries = 0;
+        while let Some((from_client, output)) = pending.pop_front() {
+            for action in output.actions {
+                let EngineAction::SendTransport { frame, .. } = action else {
+                    continue;
+                };
+                deliveries += 1;
+                assert!(deliveries < 32, "unexpected protocol loop");
+                let (receiver, source) = if from_client {
+                    (server, client_address)
+                } else {
+                    (client, server_address)
+                };
+                let response = receiver
+                    .process_inbound_transport(&frame, source, now)
+                    .unwrap();
+                pending.push_back((!from_client, response));
+            }
+        }
+    }
+
+    #[test]
+    fn prolonged_outage_keeps_rebinding_until_authenticated_recovery() {
+        let (config, client, server) = recovery_pair();
+        let now = Instant::now();
+        exchange(
+            &client,
+            &server,
+            client.initiate_handshake("server", now).unwrap(),
+            now,
+        );
+        assert!(client.has_active_session("server"));
+        let original_session = client.active_session_id("server");
+        let baseline = Instant::now();
+        let mut scheduler = EngineScheduler::new(&config);
+        assert!(scheduler
+            .tick(&client, baseline, |_, _| panic!("healthy peer rebound"))
+            .events
+            .is_empty());
+
+        let mut rebind_count = 0;
+        // Keep every recovery packet blackholed across three recovery windows.
+        for elapsed in [21, 42, 63] {
+            let tick = scheduler.tick(&client, baseline + Duration::from_secs(elapsed), |_, _| {
+                rebind_count += 1;
+                true
+            });
+            assert!(tick.errors.is_empty());
+            assert_eq!(
+                tick.events.len(),
+                1,
+                "recovery stopped at {elapsed}s without a session"
+            );
+            assert!(!client.has_active_session("server"));
+            assert!(client.has_pending_handshake("server"));
+            let immediate_retry = scheduler.tick(
+                &client,
+                baseline + Duration::from_secs(elapsed + 1),
+                |_, _| panic!("recovery was not rate limited"),
+            );
+            assert!(immediate_retry.events.is_empty());
+        }
+        assert_eq!(rebind_count, 3);
+
+        // Signal returns, but the previous flow is unusable. Only packets
+        // emitted after another successful rebind can reach the server.
+        let restored_at = baseline + Duration::from_secs(84);
+        let mut fresh_flow = false;
+        let tick = scheduler.tick(&client, restored_at, |_, _| {
+            fresh_flow = true;
+            true
+        });
+        assert!(fresh_flow);
+        for output in tick
+            .outputs
+            .into_iter()
+            .filter(|item| item.operation == ScheduledOperation::SessionRecovery)
+        {
+            exchange(&client, &server, output.output, restored_at);
+        }
+        assert!(client.has_active_session("server"));
+        assert_ne!(client.active_session_id("server"), original_session);
+        assert_eq!(
+            client.active_session_id("server"),
+            server.active_session_id("client")
+        );
+        // Authentication is not enough: verify actual IP data in both
+        // directions after recovery, without rebuilding either engine.
+        for (sender, receiver, source, source_ip, destination_ip) in [
+            (
+                &client,
+                &server,
+                "127.0.0.1:32002",
+                [10, 77, 99, 2],
+                [10, 77, 99, 1],
+            ),
+            (
+                &server,
+                &client,
+                "127.0.0.1:32001",
+                [10, 77, 99, 1],
+                [10, 77, 99, 2],
+            ),
+        ] {
+            let mut packet = vec![0u8; 20];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+            packet[8] = 64;
+            packet[9] = 17;
+            packet[12..16].copy_from_slice(&source_ip);
+            packet[16..20].copy_from_slice(&destination_ip);
+            let sent = sender.process_outbound_ip(&packet, restored_at).unwrap();
+            let [EngineAction::SendTransport { frame, .. }] = sent.actions.as_slice() else {
+                panic!("recovered session did not send data");
+            };
+            let received = receiver
+                .process_inbound_transport(frame, source.parse().unwrap(), restored_at)
+                .unwrap();
+            assert!(
+                matches!(received.actions.as_slice(), [EngineAction::WriteIpPacket { packet: actual, .. }] if actual == &packet)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_udp_rebind_can_be_retried_without_an_active_session() {
+        let (config, client, server) = recovery_pair();
+        let now = Instant::now();
+        exchange(
+            &client,
+            &server,
+            client.initiate_handshake("server", now).unwrap(),
+            now,
+        );
+        let baseline = Instant::now();
+        let mut scheduler = EngineScheduler::new(&config);
+        scheduler.tick(&client, baseline, |_, _| false);
+        let failed = scheduler.tick(&client, baseline + Duration::from_secs(21), |_, _| false);
+        assert!(matches!(
+            failed.events.as_slice(),
+            [SchedulerEvent::Recovery {
+                rebind_succeeded: false,
+                ..
+            }]
+        ));
+        assert!(!client.has_active_session("server"));
+        let retried = scheduler.tick(&client, baseline + Duration::from_secs(42), |_, _| true);
+        assert!(matches!(
+            retried.events.as_slice(),
+            [SchedulerEvent::Recovery {
+                rebind_succeeded: true,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn initial_unanswered_handshake_does_not_trigger_recovery_rebinds() {
+        let (config, client, _) = recovery_pair();
+        let baseline = Instant::now();
+        let mut scheduler = EngineScheduler::new(&config);
+        for elapsed in [0, 21, 42, 63] {
+            let tick = scheduler.tick(&client, baseline + Duration::from_secs(elapsed), |_, _| {
+                panic!("never-authenticated peer triggered established-session recovery")
+            });
+            assert!(tick.errors.is_empty());
+            assert!(tick.events.is_empty());
+            assert!(client.has_pending_handshake("server"));
+        }
+    }
+
+    #[test]
+    fn tcp_session_recovery_retries_without_requesting_udp_rebinds() {
+        let (mut config, client, server) = recovery_pair();
+        config.interface.transport = TransportConfig::Tcp;
+        config.peer[0].udp_rebind_after = 0;
+        config.peer[0].session_timeout = Some(20);
+        // Engine framing is transport-independent; only the scheduler's
+        // recovery policy differs for a TCP adapter.
+        let now = Instant::now();
+        exchange(
+            &client,
+            &server,
+            client.initiate_handshake("server", now).unwrap(),
+            now,
+        );
+        let baseline = Instant::now();
+        let mut scheduler = EngineScheduler::new(&config);
+        scheduler.tick(&client, baseline, |_, _| {
+            panic!("TCP requested a UDP rebind")
+        });
+        for elapsed in [21, 42, 63] {
+            let tick = scheduler.tick(&client, baseline + Duration::from_secs(elapsed), |_, _| {
+                panic!("TCP requested a UDP rebind")
+            });
+            assert!(tick.errors.is_empty());
+            assert!(matches!(
+                tick.events.as_slice(),
+                [SchedulerEvent::Recovery {
+                    rebind_udp: false,
+                    ..
+                }]
+            ));
+        }
+    }
 
     #[test]
     fn udp_rebind_policy_takes_precedence_over_session_timeout() {

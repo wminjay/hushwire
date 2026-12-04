@@ -234,6 +234,24 @@ impl FfiFailure {
 }
 
 impl HwRuntime {
+    fn endpoint_for_resolution(
+        &self,
+        peer_name: &str,
+    ) -> Result<crate::config::PeerEndpoint, FfiFailure> {
+        let _call = self.begin_call()?;
+        self.config
+            .peer
+            .iter()
+            .find(|peer| peer.name == peer_name)
+            .map(|peer| peer.endpoint.clone())
+            .ok_or_else(|| {
+                FfiFailure::new(
+                    HwStatus::InvalidArgument,
+                    format!("unknown peer: {peer_name}"),
+                )
+            })
+    }
+
     fn begin_call(&self) -> Result<RuntimeCall<'_>, FfiFailure> {
         let mut lifecycle = self.lifecycle.lock().map_err(|_| {
             FfiFailure::new(
@@ -721,22 +739,14 @@ pub unsafe extern "C" fn hw_runtime_resolve_peer_endpoint(
     guarded_status(error, || {
         let runtime = runtime_ref(runtime)?;
         let peer_name = borrowed_string(peer_name, peer_name_length, "peer_name")?;
-        let _call = runtime.begin_call()?;
-        let peer = runtime
-            .config
-            .peer
-            .iter()
-            .find(|peer| peer.name == peer_name)
-            .ok_or_else(|| {
-                FfiFailure::new(
-                    HwStatus::InvalidArgument,
-                    format!("unknown peer: {peer_name}"),
-                )
-            })?;
-        let endpoint = peer.endpoint.resolve().map_err(|cause| {
+        // Retain only an owned endpoint during the blocking OS DNS call.
+        // stop() must not wait for DNS in order to release the tunnel's routes
+        // and DNS settings. The caller still owns the runtime for this call.
+        let configured_endpoint = runtime.endpoint_for_resolution(peer_name)?;
+        let endpoint = configured_endpoint.resolve().map_err(|cause| {
             FfiFailure::new(
                 HwStatus::EngineError,
-                format!("could not resolve endpoint {}: {cause}", peer.endpoint),
+                format!("could not resolve endpoint {configured_endpoint}: {cause}"),
             )
         })?;
         let output = output.as_mut().ok_or_else(|| {
@@ -1327,6 +1337,34 @@ udp_rebind_after = 20
 
             hw_runtime_destroy(runtime_a);
             hw_runtime_destroy(runtime_b);
+        }
+    }
+
+    #[test]
+    fn ffi_endpoint_resolution_does_not_pin_runtime_shutdown() {
+        let config_a = config(TestConfig {
+            name: "a",
+            address: "10.77.91.1/30",
+            listen: "127.0.0.1:41101".into(),
+            private_key: [0x61; 32],
+            peer_name: "b",
+            peer_address: "10.77.91.2/32",
+            peer_endpoint: "127.0.0.1:41102".into(),
+            peer_public_key: PublicKey::from(&StaticSecret::from([0x62; 32])).to_bytes(),
+            psk: [0x63; 32],
+        });
+        let mut capture = Capture::default();
+        unsafe {
+            let runtime = create_runtime(&config_a, &mut capture);
+            let endpoint = (*runtime).endpoint_for_resolution("b").unwrap();
+            // The resolver can wait indefinitely on this owned value, without
+            // keeping an active engine call alive or preventing stop().
+            assert_eq!((*runtime).lifecycle.lock().unwrap().active_calls, 0);
+            let mut error = HwError::default();
+            assert_eq!(hw_runtime_stop(runtime, &mut error), HwStatus::Ok);
+            assert!((*runtime).endpoint_for_resolution("b").is_err());
+            hw_runtime_destroy(runtime);
+            assert_eq!(endpoint.resolve().unwrap().port(), 41102);
         }
     }
 
