@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Network
 @preconcurrency import NetworkExtension
 
 private final class HushWireUncheckedSendableBox<Value>: @unchecked Sendable {
@@ -25,6 +26,10 @@ final class HushWireIOSController: ObservableObject {
   @Published private(set) var providerRoutes: [String] = []
   @Published private(set) var providerExcludedRoutes: [String] = []
   @Published private(set) var providerDNSServers: [String] = []
+  @Published private(set) var providerIPv6Policy: HushWireIPv6Policy?
+  @Published private(set) var providerIPv6PolicyActive = false
+  @Published private(set) var ipv6DroppedPackets: UInt64 = 0
+  @Published private(set) var ipv6DroppedBytes: UInt64 = 0
   @Published private(set) var uploadRate = 0.0
   @Published private(set) var downloadRate = 0.0
   @Published private(set) var activity = "正在载入本地配置…"
@@ -33,6 +38,9 @@ final class HushWireIOSController: ObservableObject {
   @Published private(set) var isBusy = false
   @Published private(set) var now = Date()
   @Published private(set) var lastSession: HushWireLastSession?
+  @Published private(set) var networkPath = HushWireNetworkPathSnapshot()
+  @Published private(set) var recoveryDiagnostics: HushWireRecoveryDiagnostics?
+  @Published private(set) var providerSampledAt: Date?
 
   private static let lastSessionKey = "hushwire.ios.last-session-v1"
 
@@ -59,6 +67,14 @@ final class HushWireIOSController: ObservableObject {
   private var trafficSample: (date: Date, tx: UInt64, rx: UInt64)?
   private var sessionWasReady = false
   private var connectionFailed = false
+  private let pathMonitor = NWPathMonitor()
+  private var authenticationRequiredSince: Date?
+  private var lastStatusRequestApplied: UInt64 = 0
+  private var statusRequestSequence: UInt64 = 0
+  private var pendingStatusRequest: (sequence: UInt64, date: Date)?
+  private var inspectionTask: Task<Void, Never>?
+  private var inspectingProfile: HushWireProfile?
+  private var inspectionEpoch: UInt64 = 0
 
   init() {
     loadLastSession()
@@ -75,12 +91,21 @@ final class HushWireIOSController: ObservableObject {
       }
     )
     loadVPNManager()
+    pathMonitor.pathUpdateHandler = { [weak self] path in
+      let snapshot = HushWireNetworkPathSnapshot(path)
+      Task { @MainActor in self?.applyNetworkPath(snapshot) }
+    }
+    pathMonitor.start(queue: DispatchQueue(label: "com.jamie.HushWire.iOS.network-path"))
 
     let timer = DispatchSource.makeTimerSource(queue: .main)
     timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
     timer.setEventHandler { [weak self] in
       guard let self else { return }
       self.now = Date()
+      if self.connectionPhase != .connected {
+        self.uploadRate = 0
+        self.downloadRate = 0
+      }
       self.refreshProviderStatus()
       self.expireStalledStartIfNeeded()
     }
@@ -94,6 +119,7 @@ final class HushWireIOSController: ObservableObject {
     }
     pollTimer?.setEventHandler {}
     pollTimer?.cancel()
+    pathMonitor.cancel()
   }
 
   var selectedProfile: HushWireProfile? {
@@ -109,17 +135,41 @@ final class HushWireIOSController: ObservableObject {
       if startRequestInFlight { return .connecting }
       return connectionFailed ? .failed : .disconnected
     case .connecting:
-      return .connecting
+      return networkPath.isUnavailable ? .waitingForNetwork : .connecting
     case .connected:
-      guard providerReady else { return .connecting }
-      return peerSessions.contains(where: { $0.isStale }) ? .recovering : .connected
+      return HushWireConnectionHealth.phase(
+        path: networkPath, providerPath: recoveryDiagnostics?.networkPath,
+        providerReady: providerReady, peers: peerSessions, sampledAt: providerSampledAt,
+        authenticationRequiredSince: authenticationRequiredSince, now: now
+      )
     case .reasserting:
-      return .recovering
+      return networkPath.isUnavailable ? .waitingForNetwork : .recovering
     case .disconnecting:
       return .disconnecting
     @unknown default:
       return .failed
     }
+  }
+
+  func refreshAfterForeground() {
+    now = Date()
+    handleVPNStatusChange()
+    refreshProviderStatus()
+  }
+
+  private func applyNetworkPath(_ snapshot: HushWireNetworkPathSnapshot) {
+    guard snapshot != networkPath else { return }
+    let previous = networkPath
+    networkPath = snapshot
+    now = Date()
+    if previous.status != .unknown {
+      authenticationRequiredSince = now
+      trafficSample = nil
+      uploadRate = 0
+      downloadRate = 0
+    }
+    recordEvent(snapshot.isUnavailable ? .warning : .info, "App 网络路径：\(snapshot.description)")
+    refreshProviderStatus()
   }
 
   var canEditProfiles: Bool {
@@ -131,7 +181,8 @@ final class HushWireIOSController: ObservableObject {
   }
 
   var canDisconnect: Bool {
-    !isBusy && (vpnStatus == .connecting || vpnStatus == .connected || vpnStatus == .reasserting)
+    // Inspection/saving work must never hide the escape from a broken VPN.
+    vpnStatus == .connecting || vpnStatus == .connected || vpnStatus == .reasserting
   }
 
   var totalUploadBytes: UInt64 {
@@ -166,7 +217,7 @@ final class HushWireIOSController: ObservableObject {
       return "接管 \(summary.routes.count) 条路由；DNS：\(summary.dnsDescription)\(trustedWiFiDetail)"
     case .fullTunnel:
       let routeDetail =
-        "默认 IPv4 流量进入隧道；\(summary.directRoutes.count) 条直连例外；"
+        "默认 IPv4 流量进入隧道；IPv6 阻断（不转发）；\(summary.directRoutes.count) 条 IPv4 直连例外；"
         + "DNS：\(summary.dnsDescription)"
       return routeDetail + trustedWiFiDetail
     }
@@ -181,7 +232,7 @@ final class HushWireIOSController: ObservableObject {
     return "；\(count) 个可信 Wi-Fi 命中时自动断开\(outsideBehavior)"
   }
 
-  func importConfiguration(from url: URL) {
+  func importConfiguration(from url: URL) async {
     guard canEditProfiles else {
       setActivity("请先断开当前隧道，再导入配置。", kind: .warning)
       return
@@ -206,15 +257,18 @@ final class HushWireIOSController: ObservableObject {
         throw HushWireCoreError.operation("配置文件超过 1 MiB，已拒绝导入。")
       }
       let configuration = try Data(contentsOf: url, options: [.mappedIfSafe])
-      let inspection = try HushWireProfileInspector.inspectWithInferredPolicy(configuration)
+      let inspection = try await HushWireProfileInspector.inspectWithInferredPolicyAsync(
+        configuration)
+      guard vpnStatus == .invalid || vpnStatus == .disconnected else {
+        throw HushWireCoreError.operation("VPN 已开始连接，请断开后再导入配置。")
+      }
       let proposedName = url.deletingPathExtension().lastPathComponent
       let profile = try HushWireProfileStore.add(
         configuration: configuration,
         name: proposedName,
         inspection: inspection
       )
-      loadLocalProfiles(preferredSelection: profile.id)
-      profileInspection = inspection
+      loadLocalProfiles(preferredSelection: profile.id, inspection: inspection)
       isBusy = false
       setActivity(
         "“\(profile.name)”已验证并保存到本机 Keychain；私钥和 PSK 不会显示在界面中。",
@@ -234,7 +288,7 @@ final class HushWireIOSController: ObservableObject {
     fail("打开配置文件失败：\(error.localizedDescription)")
   }
 
-  func selectProfile(_ profile: HushWireProfile) {
+  func selectProfile(_ profile: HushWireProfile) async {
     guard canEditProfiles else {
       setActivity("连接期间不能切换配置。", kind: .warning)
       return
@@ -242,7 +296,10 @@ final class HushWireIOSController: ObservableObject {
     selectedProfileID = profile.id
     HushWireProfileStore.selectedProfileID = profile.id
     reloadSelectedInspection()
-    guard let inspection = profileInspection else { return }
+    await inspectionTask?.value
+    guard canEditProfiles, selectedProfile == profile, let inspection = profileInspection else {
+      return
+    }
     isBusy = true
     activeProfileID = profile.id
     lastError = nil
@@ -257,7 +314,7 @@ final class HushWireIOSController: ObservableObject {
     dnsServersText: String,
     trustedWiFiSSIDsText: String,
     autoConnectOutsideTrustedWiFi: Bool
-  ) {
+  ) async {
     guard canEditProfiles, var profile = selectedProfile else {
       setActivity("请先断开隧道，再修改配置。", kind: .warning)
       return
@@ -270,11 +327,14 @@ final class HushWireIOSController: ObservableObject {
       if autoConnectOutsideTrustedWiFi, trustedWiFiSSIDs.isEmpty {
         throw HushWireCoreError.operation("自动连接至少需要一个可信 Wi-Fi，才能定义应保持断开的网络。")
       }
-      let inspection = try HushWireProfileInspector.inspect(
+      let inspection = try await HushWireProfileInspector.inspectAsync(
         configuration,
         routePolicy: routePolicy,
         dnsServers: dnsServers
       )
+      guard vpnStatus == .invalid || vpnStatus == .disconnected else {
+        throw HushWireCoreError.operation("VPN 已开始连接，请断开后再修改配置。")
+      }
       profile.name = HushWireProfileInspector.normalizedProfileName(name)
       profile.routePolicyRawValue = routePolicy.rawValue
       profile.dnsServers = inspection.summary.dnsServers
@@ -282,8 +342,7 @@ final class HushWireIOSController: ObservableObject {
       profile.autoConnectOutsideTrustedWiFi = autoConnectOutsideTrustedWiFi
       profile.updatedAt = Date()
       try HushWireProfileStore.update(profile)
-      loadLocalProfiles(preferredSelection: profile.id)
-      profileInspection = inspection
+      loadLocalProfiles(preferredSelection: profile.id, inspection: inspection)
       activeProfileID = profile.id
       activity = "正在把自动连接策略保存到 iOS…"
       configureManager(for: profile, inspection: inspection, action: .persistPolicy)
@@ -293,18 +352,20 @@ final class HushWireIOSController: ObservableObject {
     }
   }
 
-  func validateSelectedProfile() {
+  func validateSelectedProfile() async {
     guard let profile = selectedProfile else {
       setActivity("请先导入 TOML 配置。", kind: .warning)
       return
     }
     do {
       let configuration = try HushWireProfileStore.configuration(for: profile.id)
-      profileInspection = try HushWireProfileInspector.inspect(
+      let inspection = try await HushWireProfileInspector.inspectAsync(
         configuration,
         routePolicy: profile.routePolicy,
         dnsServers: profile.dnsServers
       )
+      guard selectedProfile == profile else { return }
+      profileInspection = inspection
       lastError = nil
       setActivity("配置有效；密钥、路由与恢复参数均已通过 Core 校验。", kind: .success)
     } catch {
@@ -327,7 +388,7 @@ final class HushWireIOSController: ObservableObject {
     }
   }
 
-  func connect(fullTunnelConfirmed: Bool = false) {
+  func connect(fullTunnelConfirmed: Bool = false) async {
     guard canConnect, let profile = selectedProfile else {
       setActivity("当前配置尚未就绪。", kind: .warning)
       return
@@ -354,11 +415,17 @@ final class HushWireIOSController: ObservableObject {
 
     do {
       let configuration = try HushWireProfileStore.configuration(for: profile.id)
-      let inspection = try HushWireProfileInspector.inspect(
+      let inspection = try await HushWireProfileInspector.inspectAsync(
         configuration,
         routePolicy: profile.routePolicy,
         dnsServers: profile.dnsServers
       )
+      guard startRequestInFlight, activeProfileID == profile.id,
+        vpnStatus == .invalid || vpnStatus == .disconnected
+      else {
+        isBusy = false
+        return
+      }
       profileInspection = inspection
       configureManager(
         for: profile,
@@ -381,27 +448,24 @@ final class HushWireIOSController: ObservableObject {
     setActivity("已请求 iOS 断开隧道；正在等待系统恢复路由与 DNS。", kind: .info)
   }
 
-  func runConnectionCheck() {
+  func runConnectionCheck() async {
+    if vpnStatus == .connected || vpnStatus == .reasserting {
+      refreshProviderStatus()
+      setActivity("已请求扩展的最新认证与恢复状态；此检查不依赖域名解析。", kind: .info)
+      return
+    }
     guard let profile = selectedProfile else {
       setActivity("没有可检查的配置。", kind: .warning)
       return
     }
     do {
       let configuration = try HushWireProfileStore.configuration(for: profile.id)
-      _ = try HushWireProfileInspector.inspect(
+      _ = try await HushWireProfileInspector.inspectAsync(
         configuration,
         routePolicy: profile.routePolicy,
         dnsServers: profile.dnsServers
       )
-      if vpnStatus == .connected {
-        refreshProviderStatus()
-        setActivity(
-          providerReady ? "配置与 Packet Tunnel 运行状态正常。" : "配置有效；Packet Tunnel 仍在认证或应用网络设置。",
-          kind: providerReady ? .success : .info
-        )
-      } else {
-        setActivity("配置有效；当前未连接，因此未发送网络探测流量。", kind: .success)
-      }
+      setActivity("配置验证完成（域名配置可能查询 DNS）；未发送隧道探测流量。", kind: .success)
     } catch {
       fail("连接检查失败：\(error.localizedDescription)")
     }
@@ -415,12 +479,18 @@ final class HushWireIOSController: ObservableObject {
       "生成时间：\(DateFormatter.hushWireReport.string(from: Date()))",
       "配置：\(profileName)",
       "VPN 状态：\(vpnStatus.hushWireDescription)",
+      "界面状态：\(connectionPhase.title)",
+      "App 网络路径：\(networkPath.description)",
+      "状态采样：\(providerSampledAt.map { DateFormatter.hushWireReport.string(from: $0) } ?? "无")",
       "隧道运行：\(providerReady ? "是" : "否")",
       "Core：\(providerCoreVersion.isEmpty ? profileInspection?.coreVersion ?? "未知" : providerCoreVersion)",
       "接口：\(providerInterface.isEmpty ? summary?.interface ?? "未知" : providerInterface)",
       "传输：\(providerTransport.isEmpty ? summary?.transport ?? "未知" : providerTransport)",
       "路由策略：\(routeImpactTitle)",
       "DNS：\(summary?.dnsDescription ?? "未知")",
+      "IPv6 policy：\(providerIPv6Policy?.rawValue ?? "unknown（扩展尚未上报）")",
+      "IPv6 policy active：\(providerIPv6PolicyActive)",
+      "IPv6 dropped：\(ipv6DroppedPackets) packets / \(ipv6DroppedBytes) bytes",
       "可信 Wi-Fi 自动断开：\((selectedProfile?.trustedWiFiSSIDs.isEmpty == false) ? "已启用（名称已隐藏）" : "未启用")",
       "离开可信 Wi-Fi 自动连接：\((selectedProfile?.autoConnectOutsideTrustedWiFi == true) ? "已启用" : "未启用")",
       "最近握手：\(lastHandshake.isEmpty ? "无" : lastHandshake)",
@@ -429,6 +499,22 @@ final class HushWireIOSController: ObservableObject {
       "",
       "最近活动：",
     ]
+    if let diagnostics = recoveryDiagnostics {
+      lines.insert(
+        contentsOf: [
+          "隧道启动 ID：\(diagnostics.runID.uuidString)",
+          "隧道启动时间：\(DateFormatter.hushWireReport.string(from: diagnostics.startedAt))",
+          "扩展网络路径：\(diagnostics.networkPath.description)",
+          "路径变化：\(diagnostics.pathChangeCount)",
+          "认证握手次数：\(diagnostics.handshakeCount)",
+          "最近握手时间：\(diagnostics.lastHandshakeAt.map { DateFormatter.hushWireReport.string(from: $0) } ?? "无")",
+          "UDP 重绑定尝试：\(diagnostics.udpRebindAttempts)，提交失败：\(diagnostics.udpRebindFailures)（非恢复成功次数）",
+          "扩展最近事件（当前启动周期）：",
+        ]
+          + diagnostics.events.map {
+            "\(DateFormatter.hushWireReport.string(from: $0.date)) \($0.message)"
+          }, at: lines.count - 1)
+    }
     lines.append(
       contentsOf: events.prefix(30).map {
         "\(DateFormatter.hushWireEvent.string(from: $0.date)) [\($0.kind.rawValue)] \($0.message)"
@@ -436,7 +522,9 @@ final class HushWireIOSController: ObservableObject {
     return HushWireRedactor.redact(lines.joined(separator: "\n"))
   }
 
-  private func loadLocalProfiles(preferredSelection: UUID? = nil) {
+  private func loadLocalProfiles(
+    preferredSelection: UUID? = nil, inspection: HushWireProfileInspection? = nil
+  ) {
     do {
       profiles = try HushWireProfileStore.loadProfiles()
       let candidate = preferredSelection ?? HushWireProfileStore.selectedProfileID
@@ -445,7 +533,15 @@ final class HushWireIOSController: ObservableObject {
         ? candidate
         : profiles.first?.id
       HushWireProfileStore.selectedProfileID = selectedProfileID
-      reloadSelectedInspection()
+      if let inspection {
+        inspectionEpoch &+= 1
+        inspectionTask?.cancel()
+        inspectionTask = nil
+        inspectingProfile = nil
+        profileInspection = inspection
+      } else {
+        reloadSelectedInspection()
+      }
       if profiles.isEmpty {
         activity = "导入一份 TOML 配置即可开始；文件会先在本机验证。"
       }
@@ -459,19 +555,38 @@ final class HushWireIOSController: ObservableObject {
 
   private func reloadSelectedInspection() {
     guard let profile = selectedProfile else {
+      inspectionEpoch &+= 1
+      inspectionTask?.cancel()
+      inspectionTask = nil
+      inspectingProfile = nil
       profileInspection = nil
       return
     }
-    do {
-      let configuration = try HushWireProfileStore.configuration(for: profile.id)
-      profileInspection = try HushWireProfileInspector.inspect(
-        configuration,
-        routePolicy: profile.routePolicy,
-        dnsServers: profile.dnsServers
-      )
-    } catch {
-      profileInspection = nil
-      fail("“\(profile.name)”无法读取或验证：\(error.localizedDescription)")
+    if inspectingProfile == profile, inspectionTask != nil { return }
+    inspectionEpoch &+= 1
+    let epoch = inspectionEpoch
+    inspectionTask?.cancel()
+    inspectingProfile = profile
+    profileInspection = nil
+    inspectionTask = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if self.inspectionEpoch == epoch {
+          self.inspectionTask = nil
+          self.inspectingProfile = nil
+        }
+      }
+      do {
+        let configuration = try HushWireProfileStore.configuration(for: profile.id)
+        let inspection = try await HushWireProfileInspector.inspectAsync(
+          configuration, routePolicy: profile.routePolicy, dnsServers: profile.dnsServers
+        )
+        guard self.inspectionEpoch == epoch, self.selectedProfile == profile else { return }
+        self.profileInspection = inspection
+      } catch {
+        guard self.inspectionEpoch == epoch, self.selectedProfile == profile else { return }
+        self.fail("“\(profile.name)”无法读取或验证：\(error.localizedDescription)")
+      }
     }
   }
 
@@ -543,7 +658,7 @@ final class HushWireIOSController: ObservableObject {
     tunnelProtocol.serverAddress =
       inspection.summary.resolvedEndpoints.first
       ?? HushWireIOSConstants.serverAddress
-    tunnelProtocol.enforceRoutes = true
+    HushWireIOSRoutingProtection.apply(to: tunnelProtocol)
     let onDemandStartAuthorized =
       profile.autoConnectOutsideTrustedWiFi
       && !profile.trustedWiFiSSIDs.isEmpty
@@ -677,7 +792,7 @@ final class HushWireIOSController: ObservableObject {
       deliverConfigurationIfNeeded()
       refreshProviderStatus()
     case .reasserting:
-      activity = "iOS 正在重新建立网络路径；隧道会自动恢复。"
+      activity = "正在有时限地恢复认证；恢复窗口耗尽后会断开并释放路由与 DNS。"
     case .disconnecting:
       activity = "正在断开；等待 iOS 移除隧道路由与 DNS。"
     case .disconnected, .invalid:
@@ -696,12 +811,25 @@ final class HushWireIOSController: ObservableObject {
         lastError = nil
         connectionFailed = false
         setActivity(
-          "iOS 已断开隧道；若设备刚接入可信 Wi-Fi，这是自动断开规则正常生效。",
-          kind: .success
+          "iOS 已断开隧道；自动连接规则仍保留，正在读取断开原因。",
+          kind: .info
         )
       } else if previous == .connecting || previous == .connected || previous == .reasserting {
         if lastError == nil {
           fail("隧道意外断开；设备网络已由 iOS 恢复。", affectsConnection: true)
+        }
+      }
+      if !stopRequestedByApp {
+        let epoch = providerStatusEpoch
+        manager.connection.fetchLastDisconnectError { [weak self] error in
+          guard let error else { return }
+          let detail = HushWireRedactor.redact(error.localizedDescription)
+          Task { @MainActor in
+            guard let self, self.providerStatusEpoch == epoch,
+              self.vpnStatus == .disconnected || self.vpnStatus == .invalid
+            else { return }
+            self.setActivity("隧道已退出，VPN 路由与 DNS 已交由 iOS 清理。原因：\(detail)", kind: .warning)
+          }
         }
       }
       stopRequestedByApp = false
@@ -713,24 +841,37 @@ final class HushWireIOSController: ObservableObject {
   private func refreshProviderStatus() {
     guard
       let manager,
-      manager.connection.status == .connected,
+      manager.connection.status == .connected || manager.connection.status == .reasserting,
       let session = manager.connection as? NETunnelProviderSession
     else { return }
     let epoch = providerStatusEpoch
+    let requestedAt = Date()
+    if let pendingStatusRequest,
+      requestedAt.timeIntervalSince(pendingStatusRequest.date)
+        < HushWireConnectionHealth.maximumSnapshotAge
+    {
+      return
+    }
+    statusRequestSequence &+= 1
+    let sequence = statusRequestSequence
+    pendingStatusRequest = (sequence, requestedAt)
     do {
       try session.sendProviderMessage(Data([0x01])) { [weak self] response in
-        guard let response else { return }
         Task { @MainActor in
           guard let self, self.providerStatusEpoch == epoch else { return }
-          self.applyProviderStatus(response)
+          if self.pendingStatusRequest?.sequence == sequence { self.pendingStatusRequest = nil }
+          guard let response, sequence > self.lastStatusRequestApplied else { return }
+          self.lastStatusRequestApplied = sequence
+          self.applyProviderStatus(response, sampledAt: requestedAt)
         }
       }
     } catch {
+      pendingStatusRequest = nil
       // Polling is best-effort. Configuration delivery has its own surfaced error path.
     }
   }
 
-  private func applyProviderStatus(_ data: Data) {
+  private func applyProviderStatus(_ data: Data, sampledAt: Date) {
     guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       return
     }
@@ -742,6 +883,25 @@ final class HushWireIOSController: ObservableObject {
     let configurationInstalled =
       (object["configurationInstalled"] as? NSNumber)?.boolValue ?? false
     let newHandshake = object["lastHandshake"] as? String ?? ""
+    let previousDiagnostics = recoveryDiagnostics
+    if let value = object["recoveryDiagnostics"],
+      let encoded = try? JSONSerialization.data(withJSONObject: value)
+    {
+      recoveryDiagnostics = try? JSONDecoder().decode(
+        HushWireRecoveryDiagnostics.self, from: encoded)
+    } else {
+      recoveryDiagnostics = nil
+    }
+    if let diagnostics = recoveryDiagnostics {
+      if diagnostics.runID != previousDiagnostics?.runID {
+        trafficSample = nil
+        recordEvent(.info, "隧道启动 ID：\(diagnostics.runID.uuidString)")
+      } else if diagnostics.networkPath != previousDiagnostics?.networkPath {
+        authenticationRequiredSince = sampledAt
+      }
+    }
+    providerSampledAt = sampledAt
+    now = Date()
 
     providerReady = running
     providerInterface = object["interface"] as? String ?? ""
@@ -750,6 +910,11 @@ final class HushWireIOSController: ObservableObject {
     providerRoutes = object["routes"] as? [String] ?? []
     providerExcludedRoutes = object["excludedRoutes"] as? [String] ?? []
     providerDNSServers = object["dnsServers"] as? [String] ?? []
+    providerIPv6Policy = (object["ipv6Policy"] as? String).flatMap(
+      HushWireIPv6Policy.init(rawValue:))
+    providerIPv6PolicyActive = (object["ipv6PolicyActive"] as? NSNumber)?.boolValue ?? false
+    ipv6DroppedPackets = Self.uint64(object["ipv6DroppedPackets"])
+    ipv6DroppedBytes = Self.uint64(object["ipv6DroppedBytes"])
 
     let peerObjects = object["peers"] as? [[String: Any]] ?? []
     peerSessions = peerObjects.compactMap { peer in
@@ -767,7 +932,11 @@ final class HushWireIOSController: ObservableObject {
     }
     updateTrafficRates()
 
-    if !newHandshake.isEmpty, newHandshake != lastHandshake {
+    if !newHandshake.isEmpty,
+      newHandshake != lastHandshake
+        || recoveryDiagnostics?.handshakeCount != previousDiagnostics?.handshakeCount
+        || recoveryDiagnostics?.runID != previousDiagnostics?.runID
+    {
       lastHandshake = newHandshake
       recordEvent(.success, "认证握手完成：\(newHandshake)")
     } else {
@@ -868,7 +1037,7 @@ final class HushWireIOSController: ObservableObject {
     guard elapsed > 0 else { return }
     uploadRate = tx >= sample.tx ? Double(tx - sample.tx) / elapsed : 0
     downloadRate = rx >= sample.rx ? Double(rx - sample.rx) / elapsed : 0
-    if peerSessions.contains(where: { $0.isStale }) {
+    if connectionPhase != .connected {
       uploadRate = 0
       downloadRate = 0
     }
@@ -890,6 +1059,9 @@ final class HushWireIOSController: ObservableObject {
   private func clearLiveSession() {
     providerStatusEpoch &+= 1
     providerReady = false
+    providerSampledAt = nil
+    pendingStatusRequest = nil
+    authenticationRequiredSince = nil
     configurationDeliveryInFlight = false
     activeProfileID = nil
     peerSessions = []
@@ -899,6 +1071,10 @@ final class HushWireIOSController: ObservableObject {
     providerCoreVersion = ""
     providerRoutes = []
     providerExcludedRoutes = []
+    providerIPv6Policy = nil
+    providerIPv6PolicyActive = false
+    ipv6DroppedPackets = 0
+    ipv6DroppedBytes = 0
     providerDNSServers = []
     uploadRate = 0
     downloadRate = 0

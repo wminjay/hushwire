@@ -134,7 +134,7 @@ struct HushWirePeerConfiguration: Identifiable, Equatable, Sendable {
   let sessionTimeout: UInt64
 }
 
-struct HushWireProfileInspection: Equatable {
+struct HushWireProfileInspection: Equatable, Sendable {
   let summary: HushWireConfigurationSummary
   let peers: [HushWirePeerConfiguration]
   let coreVersion: String
@@ -142,6 +142,25 @@ struct HushWireProfileInspection: Equatable {
 
 enum HushWireProfileInspector {
   static let maximumConfigurationSize = 1_048_576
+  private static let worker = HushWireBoundedOperation<HushWireProfileInspection>(
+    label: "com.jamie.HushWire.iOS.profile-inspection"
+  )
+
+  static func inspectAsync(
+    _ configuration: Data,
+    routePolicy: HushWireRoutePolicy,
+    dnsServers: [String]
+  ) async throws -> HushWireProfileInspection {
+    try await worker.run(timeout: 8) {
+      try inspect(configuration, routePolicy: routePolicy, dnsServers: dnsServers)
+    }
+  }
+
+  static func inspectWithInferredPolicyAsync(_ configuration: Data) async throws
+    -> HushWireProfileInspection
+  {
+    try await worker.run(timeout: 8) { try inspectWithInferredPolicy(configuration) }
+  }
 
   static func inspect(
     _ configuration: Data,

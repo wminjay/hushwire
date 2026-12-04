@@ -121,8 +121,38 @@ On a physical iPhone:
 - Trusted Wi-Fi names remain in app-local profile metadata and are omitted from
   exported diagnostics.
 
-The client is IPv4-only. A full-tunnel label therefore means global IPv4
-traffic, not IPv6.
+The forwarding core is IPv4-only. Starting with iOS build 5, **全局** means
+**IPv4 tunnel + IPv6 fail-closed**, not IPv6 direct access: the provider installs
+an IPv6 sink address and `::/0` included route, with no IPv6 exclusions. It
+explicitly drops/counts `AF_INET6` packets instead of forwarding them. IPv6-only
+destinations will fail; dual-stack applications must use their IPv4 fallback.
+No DNS AAAA filtering is involved. Host-route and split-route modes do not
+claim IPv6 protection (`bypassed`). macOS behavior is unchanged by this fix.
+Full mode requires MTU >= 1280 for the IPv6 sink interface; smaller values are
+explicitly rejected, never silently upgraded or allowed to disable protection.
+
+The iOS protocol uses `enforceRoutes = true`, `includeAllNetworks = false`, and
+`excludeLocalNetworks = false`. Apple documents that enforced IPv4/IPv6 routes
+override both local routing and app interface scoping. This preserves arbitrary
+**IPv4** `excluded_ips` and endpoint exceptions without creating IPv6 exceptions.
+`includeAllNetworks` would override `enforceRoutes` and change traffic handling
+during reconnect; it is deliberately not enabled. Unsafe saved full-tunnel
+protocol settings are rejected with an instruction to re-save the VPN profile.
+
+This is protection while the full-tunnel network settings are installed, not an
+always-on device kill switch: authenticated preflight still precedes route/DNS
+installation; an actual stop, trusted-Wi-Fi disconnect, or bounded recovery
+failure removes VPN settings and restores the underlying network as before.
+Apple-controlled system/control-plane traffic is not a claim of application
+IPv6 forwarding support. Verify the physical-device matrix in
+[IPv6 fail-closed validation](docs/ipv6-fail-closed.md) before calling a build
+leak-tested; unit tests cannot prove iOS kernel routing behavior.
+
+Diagnostics report `ipv6Policy` (`blocked` / `tunneled` / `bypassed`),
+`ipv6PolicyActive`, `ipv6DroppedPackets`, and `ipv6DroppedBytes`. `tunneled` is
+reserved for future dual-stack support; full mode always selects `blocked`.
+The policy is not a live connectivity probe. Zero drops does not prove a leak
+or successful blocking: an app may have already selected IPv4.
 
 ## Privacy and diagnostics
 

@@ -194,7 +194,7 @@ struct HushWireProfileSelectorSheet: View {
         Section {
           ForEach(controller.profiles) { profile in
             Button {
-              controller.selectProfile(profile)
+              Task { await controller.selectProfile(profile) }
               dismiss()
             } label: {
               HStack(spacing: 12) {

@@ -21,7 +21,7 @@ struct HushWireDiagnosticsView: View {
             recentActivitySection
 
             Button {
-              controller.runConnectionCheck()
+              Task { await controller.runConnectionCheck() }
             } label: {
               Label("运行连接检查", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                 .font(.headline)
@@ -112,6 +112,45 @@ struct HushWireDiagnosticsView: View {
       HushWireSectionLabel(title: "会话详情")
       HushWireCard {
         HushWireValueRow(
+          title: "IPv6 policy",
+          value: controller.providerIPv6Policy?.rawValue ?? "未知（扩展尚未上报）")
+        HushWireDivider()
+        HushWireValueRow(
+          title: "IPv6 策略已安装", value: controller.providerIPv6PolicyActive ? "是" : "否")
+        HushWireDivider()
+        HushWireValueRow(
+          title: "IPv6 已丢弃",
+          value: "\(controller.ipv6DroppedPackets) 包 · \(HushWireFormatters.bytes(controller.ipv6DroppedBytes))")
+        HushWireDivider()
+        HushWireValueRow(title: "App 网络路径", value: controller.networkPath.description)
+        HushWireDivider()
+        HushWireValueRow(
+          title: "扩展状态采样时间",
+          value: controller.providerSampledAt?.formatted(date: .abbreviated, time: .standard)
+            ?? "暂无实时采样"
+        )
+        HushWireDivider()
+        if let diagnostics = controller.recoveryDiagnostics {
+          HushWireValueRow(
+            title: "最近隧道启动 ID", value: diagnostics.runID.uuidString, monospaced: true)
+          HushWireDivider()
+          HushWireValueRow(title: "扩展网络路径", value: diagnostics.networkPath.description)
+          HushWireDivider()
+          HushWireValueRow(title: "认证握手次数", value: "\(diagnostics.handshakeCount)")
+          HushWireDivider()
+          HushWireValueRow(
+            title: "最近握手时间",
+            value: diagnostics.lastHandshakeAt?.formatted(date: .abbreviated, time: .standard)
+              ?? "尚未握手"
+          )
+          HushWireDivider()
+          HushWireValueRow(
+            title: "UDP 重绑定尝试",
+            value:
+              "\(diagnostics.udpRebindAttempts) 次，提交失败 \(diagnostics.udpRebindFailures) 次；非恢复成功数")
+          HushWireDivider()
+        }
+        HushWireValueRow(
           title: "Peer",
           value: controller.peerSessions.first?.name
             ?? controller.profileInspection?.peers.first?.name
@@ -151,7 +190,7 @@ struct HushWireDiagnosticsView: View {
         )
         HushWireDivider()
         HushWireValueRow(
-          title: "最近握手",
+          title: "最近认证流量（采样时）",
           value: controller.peerSessions.first?.healthDescription
             ?? (controller.lastHandshake.isEmpty ? "当前无会话" : controller.lastHandshake)
         )
@@ -297,6 +336,8 @@ struct HushWireDiagnosticsView: View {
     switch controller.connectionPhase {
     case .connected: "隧道健康"
     case .recovering: "正在自动恢复"
+    case .waitingForNetwork: "无网络，等待恢复"
+    case .checkingConnection: "等待最新状态"
     case .connecting: "正在认证"
     case .disconnecting: "正在安全断开"
     case .failed: "需要检查"
@@ -306,6 +347,15 @@ struct HushWireDiagnosticsView: View {
   }
 
   private var healthDetail: String {
+    if controller.connectionPhase == .waitingForNetwork {
+      return "尚无可用网络路径；网络恢复后会继续尝试认证。"
+    }
+    if controller.connectionPhase == .checkingConnection {
+      return "扩展状态尚未更新，不能用上次的报告确认连通。"
+    }
+    if controller.connectionPhase == .recovering {
+      return "等待对端新的认证流量；路径可用不代表隧道已恢复。"
+    }
     if let peer = controller.peerSessions.first {
       return "最近认证流量：\(peer.healthDescription)"
     }
@@ -316,6 +366,8 @@ struct HushWireDiagnosticsView: View {
     switch controller.connectionPhase {
     case .connected: "checkmark.circle.fill"
     case .recovering: "arrow.triangle.2.circlepath.circle.fill"
+    case .waitingForNetwork: "wifi.slash"
+    case .checkingConnection: "clock.arrow.circlepath"
     case .failed: "exclamationmark.circle.fill"
     case .connecting, .disconnecting: "clock.fill"
     default: "minus.circle.fill"
@@ -325,7 +377,7 @@ struct HushWireDiagnosticsView: View {
   private var healthColor: Color {
     switch controller.connectionPhase {
     case .connected: HushWireTheme.healthy
-    case .recovering: HushWireTheme.warning
+    case .recovering, .waitingForNetwork, .checkingConnection: HushWireTheme.warning
     case .failed: .red
     case .connecting: HushWireTheme.primary
     default: .secondary

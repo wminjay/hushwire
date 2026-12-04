@@ -214,11 +214,17 @@ allowed_ips = ["0.0.0.0/0"]
 
 That means peer A will send every IPv4 destination to peer B through HushWire.
 
-HushWire currently manages IPv4 routes only and does not change the system DNS
+The command-line client currently manages IPv4 routes only and does not change the system DNS
 configuration. A full-tunnel profile therefore does not by itself prevent DNS
 queries from using an existing local or VPN resolver, and it does not carry
 IPv6 traffic. Configure DNS and IPv6 separately when those paths must not bypass
 the tunnel.
+
+The **iOS Packet Tunnel client** has a separate policy: full mode is IPv4
+tunneling plus IPv6 fail-closed (IPv6 packets captured and dropped), with
+optional tunnel DNS. This is not full IPv6 forwarding and does not change the
+CLI or macOS policy. See [iOS network safety](ios/README.md#network-safety) and
+the [physical-device acceptance checklist](ios/docs/ipv6-fail-closed.md).
 
 Peer B must also be configured as an exit node at the operating-system level. Passing `--exit-node` to `up` does this automatically (on Linux, via iptables):
 

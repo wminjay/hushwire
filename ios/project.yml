@@ -15,7 +15,7 @@ settings:
   base:
     CLANG_ENABLE_MODULES: YES
     CODE_SIGN_STYLE: Automatic
-    CURRENT_PROJECT_VERSION: 1
+    CURRENT_PROJECT_VERSION: 5
     DEVELOPMENT_TEAM: 95Q852BXKJ
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     MARKETING_VERSION: 0.7.0
@@ -50,6 +50,7 @@ targets:
       - framework: ../dist/HushWireCore-iOS.xcframework
         embed: false
       - sdk: NetworkExtension.framework
+      - sdk: Network.framework
       - sdk: Security.framework
 
   HushWirePacketTunnel:

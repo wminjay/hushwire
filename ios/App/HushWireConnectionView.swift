@@ -60,7 +60,7 @@ struct HushWireConnectionView: View {
     .sheet(isPresented: $showingFullTunnelConfirmation) {
       HushWireFullTunnelConfirmationView(controller: controller) {
         showingFullTunnelConfirmation = false
-        controller.connect(fullTunnelConfirmed: true)
+        Task { await controller.connect(fullTunnelConfirmed: true) }
       }
     }
   }
@@ -106,7 +106,7 @@ struct HushWireConnectionView: View {
   @ViewBuilder
   private var primaryAction: some View {
     switch controller.connectionPhase {
-    case .connected, .recovering:
+    case .connected, .recovering, .waitingForNetwork, .checkingConnection:
       Button(role: .destructive) {
         controller.disconnect()
       } label: {
@@ -148,7 +148,7 @@ struct HushWireConnectionView: View {
         if controller.selectedProfile?.routePolicy == .fullTunnel {
           showingFullTunnelConfirmation = true
         } else {
-          controller.connect()
+          Task { await controller.connect() }
         }
       } label: {
         Label("连接", systemImage: "power")
@@ -372,7 +372,7 @@ struct HushWireConnectionView: View {
   private var statusColor: Color {
     switch controller.connectionPhase {
     case .connected: HushWireTheme.healthy
-    case .recovering: HushWireTheme.warning
+    case .recovering, .waitingForNetwork, .checkingConnection: HushWireTheme.warning
     case .failed: .red
     case .connecting: HushWireTheme.primary
     default: .secondary
@@ -383,6 +383,8 @@ struct HushWireConnectionView: View {
     switch controller.connectionPhase {
     case .connected: "checkmark.shield.fill"
     case .recovering: "arrow.triangle.2.circlepath"
+    case .waitingForNetwork: "wifi.slash"
+    case .checkingConnection: "clock.arrow.circlepath"
     case .failed: "exclamationmark.shield.fill"
     default: "shield"
     }
@@ -393,7 +395,11 @@ struct HushWireConnectionView: View {
     case .connected:
       "已认证 · \(HushWireFormatters.duration(controller.connectionDuration))"
     case .recovering:
-      controller.peerSessions.first?.healthDescription ?? "网络路径正在恢复"
+      "等待对端新的认证流量，确认恢复后自动更新"
+    case .waitingForNetwork:
+      "等待 Wi-Fi 或蜂窝网络恢复，无需手动重连"
+    case .checkingConnection:
+      "正在获取隧道最新状态，暂不能确认连通"
     case .connecting:
       "认证成功前不会接管受保护流量"
     case .disconnecting:
@@ -411,7 +417,7 @@ struct HushWireConnectionView: View {
     if controller.lastError != nil { return .red }
     return switch controller.connectionPhase {
     case .connected: HushWireTheme.healthy
-    case .recovering: HushWireTheme.warning
+    case .recovering, .waitingForNetwork, .checkingConnection: HushWireTheme.warning
     default: .secondary
     }
   }
@@ -446,7 +452,7 @@ private struct HushWireFullTunnelConfirmationView: View {
             .font(.system(size: 42))
             .foregroundStyle(HushWireTheme.warning)
             .frame(maxWidth: .infinity)
-          Text("本次连接会接管默认 IPv4 流量")
+          Text("本次连接会接管默认 IPv4 流量，并阻断 IPv6")
             .font(.title2.bold())
             .frame(maxWidth: .infinity)
             .multilineTextAlignment(.center)

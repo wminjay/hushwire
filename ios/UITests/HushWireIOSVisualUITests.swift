@@ -27,6 +27,7 @@ final class HushWireIOSVisualUITests: XCTestCase {
     captureScreen(named: "Diagnostics")
   }
 
+  @MainActor
   private func captureScreen(named name: String) {
     let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
     attachment.name = name

@@ -56,6 +56,8 @@ enum HushWireConnectionPhase: Equatable, Sendable {
   case connecting
   case connected
   case recovering
+  case waitingForNetwork
+  case checkingConnection
   case disconnecting
   case failed
 
@@ -66,9 +68,50 @@ enum HushWireConnectionPhase: Equatable, Sendable {
     case .connecting: "正在建立安全连接"
     case .connected: "已连接"
     case .recovering: "正在自动恢复"
+    case .waitingForNetwork: "无网络，等待恢复"
+    case .checkingConnection: "正在确认连接"
     case .disconnecting: "正在断开"
     case .failed: "连接失败"
     }
+  }
+}
+
+enum HushWireConnectionHealth {
+  static let maximumSnapshotAge: TimeInterval = 5
+
+  static func phase(
+    path: HushWireNetworkPathSnapshot,
+    providerPath: HushWireNetworkPathSnapshot?,
+    providerReady: Bool,
+    peers: [HushWirePeerSession],
+    sampledAt: Date?,
+    authenticationRequiredSince: Date?,
+    now: Date
+  ) -> HushWireConnectionPhase {
+    if path.isUnavailable { return .waitingForNetwork }
+    guard let sampledAt else { return .checkingConnection }
+    let age = now.timeIntervalSince(sampledAt)
+    guard age >= 0, age <= maximumSnapshotAge else { return .checkingConnection }
+    if providerPath?.isUnavailable == true { return .waitingForNetwork }
+    guard providerReady else { return .connecting }
+    guard !peers.isEmpty else { return .checkingConnection }
+    if peers.contains(where: { peer in
+      guard let lastSeen = peer.lastSeenMillisecondsAgo else { return true }
+      return peer.isStale
+        || (peer.recoveryTimeoutMilliseconds > 0
+          && Double(lastSeen) + age * 1_000 >= Double(peer.recoveryTimeoutMilliseconds))
+    }) {
+      return .recovering
+    }
+    if let required = authenticationRequiredSince,
+      peers.contains(where: {
+        guard let lastSeen = $0.lastSeenMillisecondsAgo else { return true }
+        return sampledAt.timeIntervalSince(required) * 1_000 < Double(lastSeen)
+      })
+    {
+      return .recovering
+    }
+    return .connected
   }
 }
 

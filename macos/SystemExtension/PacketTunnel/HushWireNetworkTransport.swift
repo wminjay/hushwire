@@ -8,12 +8,14 @@ import Network
 final class HushWireNetworkTransport: @unchecked Sendable {
   typealias FrameHandler = @Sendable (Data, HushWireEndpoint) -> Void
   typealias EventHandler = @Sendable (String) -> Void
+  typealias PathChangeHandler = @Sendable (String) -> Void
 
   /// Every mutable member is accessed only from `queue`.
   private final class ConnectionState: @unchecked Sendable {
     let connection: NWConnection
     let endpoint: HushWireEndpoint
     var tcpReadBuffer = Data()
+    var wasViable = false
 
     init(connection: NWConnection, endpoint: HushWireEndpoint) {
       self.connection = connection
@@ -25,17 +27,20 @@ final class HushWireNetworkTransport: @unchecked Sendable {
   private let queue = DispatchQueue(label: "com.jamie.HushWire.PacketTunnel.transport")
   private let frameHandler: FrameHandler
   private let eventHandler: EventHandler
+  private let pathChangeHandler: PathChangeHandler?
   private var connections: [HushWireEndpoint: ConnectionState] = [:]
   private var running = true
 
   init(
     mode: HushWireTransportKind,
     frameHandler: @escaping FrameHandler,
-    eventHandler: @escaping EventHandler
+    eventHandler: @escaping EventHandler,
+    pathChangeHandler: PathChangeHandler? = nil
   ) {
     self.mode = mode
     self.frameHandler = frameHandler
     self.eventHandler = eventHandler
+    self.pathChangeHandler = pathChangeHandler
   }
 
   func send(
@@ -123,7 +128,14 @@ final class HushWireNetworkTransport: @unchecked Sendable {
       return existing
     }
 
-    let parameters: NWParameters = mode == .udp ? .udp : .tcp
+    let parameters: NWParameters
+    if mode == .tcp {
+      let tcpOptions = NWProtocolTCP.Options()
+      tcpOptions.noDelay = true
+      parameters = NWParameters(tls: nil, tcp: tcpOptions)
+    } else {
+      parameters = .udp
+    }
     // A restarted tunnel must get a fresh local flow. Reusing the just-cancelled
     // five-tuple can leave the responder addressing its previous encrypted
     // session until the configured recovery timeout forces a UDP rebind.
@@ -135,6 +147,30 @@ final class HushWireNetworkTransport: @unchecked Sendable {
     )
     let state = ConnectionState(connection: connection, endpoint: endpoint)
     connections[endpoint] = state
+
+    connection.betterPathUpdateHandler = { [weak self, weak state] hasBetterPath in
+      guard hasBetterPath, let self, let state else { return }
+      self.queue.async {
+        guard self.running, self.connections[state.endpoint] === state else { return }
+        self.eventHandler("检测到更优底层网络路径，正在切换到新连接。")
+        self.remove(state)
+        self.pathChangeHandler?("更优底层网络路径")
+      }
+    }
+
+    connection.viabilityUpdateHandler = { [weak self, weak state] isViable in
+      guard let self, let state else { return }
+      self.queue.async {
+        guard self.running, self.connections[state.endpoint] === state else { return }
+        if isViable {
+          state.wasViable = true
+        } else if state.wasViable {
+          self.eventHandler("到 \(state.endpoint.displayString) 的底层连接已失效，正在释放旧流。")
+          self.remove(state)
+          self.pathChangeHandler?("底层传输连接失效")
+        }
+      }
+    }
 
     connection.stateUpdateHandler = { [weak self, weak state] newState in
       guard let self, let state else { return }
@@ -149,6 +185,9 @@ final class HushWireNetworkTransport: @unchecked Sendable {
           self.eventHandler(
             "到 \(state.endpoint.displayString) 的连接正在等待网络：\(error.localizedDescription)"
           )
+          if state.wasViable {
+            self.remove(state)
+          }
         case .cancelled:
           self.remove(state)
         default:

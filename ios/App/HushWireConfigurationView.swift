@@ -141,7 +141,7 @@ struct HushWireConfigurationView: View {
       )
 
       Button {
-        controller.validateSelectedProfile()
+        Task { await controller.validateSelectedProfile() }
       } label: {
         Label("验证配置", systemImage: "checkmark.shield")
           .font(.headline)
@@ -457,12 +457,14 @@ struct HushWireConfigurationView: View {
   }
 
   private func saveDraft() {
-    controller.updateSelectedProfile(
-      name: draftName,
-      routePolicy: draftPolicy,
-      dnsServersText: draftDNSServers,
-      trustedWiFiSSIDsText: draftTrustedWiFiSSIDs,
-      autoConnectOutsideTrustedWiFi: draftAutoConnectOutsideTrustedWiFi
-    )
+    Task {
+      await controller.updateSelectedProfile(
+        name: draftName,
+        routePolicy: draftPolicy,
+        dnsServersText: draftDNSServers,
+        trustedWiFiSSIDsText: draftTrustedWiFiSSIDs,
+        autoConnectOutsideTrustedWiFi: draftAutoConnectOutsideTrustedWiFi
+      )
+    }
   }
 }

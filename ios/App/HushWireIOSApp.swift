@@ -12,6 +12,7 @@ struct HushWireIOSApp: App {
   @StateObject private var controller = HushWireIOSController()
   @State private var selectedTab = HushWireTab.connection
   @State private var showingImporter = false
+  @Environment(\.scenePhase) private var scenePhase
 
   var body: some Scene {
     WindowGroup {
@@ -50,14 +51,17 @@ struct HushWireIOSApp: App {
         switch result {
         case .success(let urls):
           if let url = urls.first {
-            controller.importConfiguration(from: url)
+            Task { await controller.importConfiguration(from: url) }
           }
         case .failure(let error):
           controller.reportImportFailure(error)
         }
       }
       .onOpenURL { url in
-        controller.importConfiguration(from: url)
+        Task { await controller.importConfiguration(from: url) }
+      }
+      .onChange(of: scenePhase) { _, phase in
+        if phase == .active { controller.refreshAfterForeground() }
       }
     }
   }

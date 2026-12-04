@@ -230,6 +230,22 @@ final class HushWireCoreRuntime: @unchecked Sendable {
     }
   }
 
+  func sendKeepaliveProbe(peerName: String) throws {
+    let payload: [UInt8] = [0x01]
+    try withPeerName(peerName, operation: "发送链路探测") { handle, bytes, error in
+      payload.withUnsafeBufferPointer { payloadBytes in
+        hw_runtime_create_keepalive(
+          handle,
+          bytes.baseAddress,
+          bytes.count,
+          payloadBytes.baseAddress,
+          payloadBytes.count,
+          error
+        )
+      }
+    }
+  }
+
   func resolvePeerEndpoint(peerName: String) throws -> HushWireEndpoint {
     var endpoint = HWEndpoint()
     try withPeerName(peerName, operation: "重新解析 Peer endpoint") {
