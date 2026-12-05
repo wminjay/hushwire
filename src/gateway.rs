@@ -873,6 +873,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "stb0".to_string(),
                 address: "10.77.4.2/30".parse().unwrap(),
+                address_v6: None,
                 listen: "0.0.0.0:27779".parse().unwrap(),
                 transport: TransportConfig::Udp,
                 mtu,

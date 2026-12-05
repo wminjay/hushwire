@@ -68,16 +68,52 @@ struct HushWireInterfaceMetadata: Sendable {
   let transport: HushWireTransportKind
   let mtu: UInt16
   let listen: HushWireEndpoint
+  let ipv6AddressBytes: [UInt8]?
+  let ipv6PrefixLength: UInt8?
+
+  init(
+    addressBytes: [UInt8],
+    prefixLength: UInt8,
+    transport: HushWireTransportKind,
+    mtu: UInt16,
+    listen: HushWireEndpoint,
+    ipv6AddressBytes: [UInt8]? = nil,
+    ipv6PrefixLength: UInt8? = nil
+  ) {
+    self.addressBytes = addressBytes
+    self.prefixLength = prefixLength
+    self.transport = transport
+    self.mtu = mtu
+    self.listen = listen
+    self.ipv6AddressBytes = ipv6AddressBytes
+    self.ipv6PrefixLength = ipv6PrefixLength
+  }
 
   var address: String {
     addressBytes.prefix(4).map(String.init).joined(separator: ".")
   }
 
   var cidr: String { "\(address)/\(prefixLength)" }
+
+  var ipv6Address: String? {
+    guard let ipv6AddressBytes, ipv6AddressBytes.count >= 16 else { return nil }
+    return IPv6Address(Data(ipv6AddressBytes.prefix(16)))?.debugDescription
+  }
+
+  var ipv6CIDR: String? {
+    guard let ipv6Address, let ipv6PrefixLength else { return nil }
+    return "\(ipv6Address)/\(ipv6PrefixLength)"
+  }
+
+  var displayCIDR: String {
+    if let ipv6CIDR { return "\(cidr), \(ipv6CIDR)" }
+    return cidr
+  }
 }
 
 struct HushWireRouteMetadata: Sendable {
   let peerName: String
+  let family: UInt8
   let networkBytes: [UInt8]
   let prefixLength: UInt8
   let routeKind: HushWireRouteKind
@@ -87,8 +123,35 @@ struct HushWireRouteMetadata: Sendable {
   let udpRebindAfter: UInt16
   let sessionTimeout: UInt64
 
+  init(
+    peerName: String,
+    family: UInt8 = 4,
+    networkBytes: [UInt8],
+    prefixLength: UInt8,
+    routeKind: HushWireRouteKind,
+    configuredEndpoint: String,
+    endpoint: HushWireEndpoint,
+    persistentKeepalive: UInt16,
+    udpRebindAfter: UInt16,
+    sessionTimeout: UInt64
+  ) {
+    self.peerName = peerName
+    self.family = family
+    self.networkBytes = networkBytes
+    self.prefixLength = prefixLength
+    self.routeKind = routeKind
+    self.configuredEndpoint = configuredEndpoint
+    self.endpoint = endpoint
+    self.persistentKeepalive = persistentKeepalive
+    self.udpRebindAfter = udpRebindAfter
+    self.sessionTimeout = sessionTimeout
+  }
+
   var network: String {
-    networkBytes.prefix(4).map(String.init).joined(separator: ".")
+    if family == 6 {
+      return IPv6Address(Data(networkBytes.prefix(16)))?.debugDescription ?? "::"
+    }
+    return networkBytes.prefix(4).map(String.init).joined(separator: ".")
   }
 
   var cidr: String { "\(network)/\(prefixLength)" }
@@ -102,6 +165,7 @@ struct HushWireRouteMetadata: Sendable {
   func replacingEndpoint(_ endpoint: HushWireEndpoint) -> Self {
     Self(
       peerName: peerName,
+      family: family,
       networkBytes: networkBytes,
       prefixLength: prefixLength,
       routeKind: routeKind,
@@ -246,6 +310,21 @@ final class HushWireCoreRuntime: @unchecked Sendable {
     }
   }
 
+  @discardableResult
+  func invalidatePeer(peerName: String) throws -> Bool {
+    var invalidated: UInt8 = 0
+    try withPeerName(peerName, operation: "重置 Peer 会话") { handle, bytes, error in
+      hw_runtime_invalidate_peer(
+        handle,
+        bytes.baseAddress,
+        bytes.count,
+        &invalidated,
+        error
+      )
+    }
+    return invalidated != 0
+  }
+
   func resolvePeerEndpoint(peerName: String) throws -> HushWireEndpoint {
     var endpoint = HWEndpoint()
     try withPeerName(peerName, operation: "重新解析 Peer endpoint") {
@@ -326,12 +405,17 @@ final class HushWireCoreRuntime: @unchecked Sendable {
     guard let transport = HushWireTransportKind(rawValue: value.transport) else {
       throw HushWireCoreError.operation("配置包含未知传输类型 \(value.transport)。")
     }
+    let ipv6AddressBytes: [UInt8]? =
+      value.has_ipv6 != 0 ? withUnsafeBytes(of: value.ipv6_address) { Array($0) } : nil
+    let ipv6PrefixLength: UInt8? = value.has_ipv6 != 0 ? value.ipv6_prefix_length : nil
     return HushWireInterfaceMetadata(
       addressBytes: withUnsafeBytes(of: value.address) { Array($0) },
       prefixLength: value.prefix_length,
       transport: transport,
       mtu: value.mtu,
-      listen: HushWireEndpoint(value.listen)
+      listen: HushWireEndpoint(value.listen),
+      ipv6AddressBytes: ipv6AddressBytes,
+      ipv6PrefixLength: ipv6PrefixLength
     )
   }
 
@@ -516,6 +600,7 @@ private func hushWireVisitRoute(
   collector.routes.append(
     HushWireRouteMetadata(
       peerName: copiedString(peerName, length: peerNameLength),
+      family: value.family,
       networkBytes: withUnsafeBytes(of: value.network) { Array($0) },
       prefixLength: value.prefix_length,
       routeKind: routeKind,

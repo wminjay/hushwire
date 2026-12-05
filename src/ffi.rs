@@ -18,7 +18,7 @@ use crate::engine::{Engine, EngineAction, EngineEvent, EngineOutput, HandshakeRo
 use crate::router::Router;
 use crate::scheduler::EngineScheduler;
 
-pub const HW_CORE_ABI_VERSION: u32 = 3;
+pub const HW_CORE_ABI_VERSION: u32 = 4;
 const ERROR_MESSAGE_CAPACITY: usize = 512;
 
 #[repr(i32)]
@@ -69,16 +69,24 @@ pub struct HwInterfaceConfig {
     pub transport: u8,
     pub mtu: u16,
     pub listen: HwEndpoint,
+    /// `0` when IPv4-only, `1` when `ipv6_address` is configured.
+    pub has_ipv6: u8,
+    pub ipv6_prefix_length: u8,
+    pub reserved: [u8; 2],
+    pub ipv6_address: [u8; 16],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HwRouteConfig {
-    pub network: [u8; 4],
+    /// `4` for IPv4 and `6` for IPv6.
+    pub family: u8,
     pub prefix_length: u8,
     /// `1` for an included tunnel route and `2` for a direct-route exclusion.
     pub route_kind: u8,
-    pub reserved: [u8; 2],
+    pub reserved: u8,
+    /// IPv4 network in first 4 bytes, IPv6 network in all 16 bytes.
+    pub network: [u8; 16],
     pub endpoint: HwEndpoint,
     pub persistent_keepalive: u16,
     pub udp_rebind_after: u16,
@@ -832,6 +840,10 @@ pub unsafe extern "C" fn hw_runtime_get_interface_config(
         let output = output
             .as_mut()
             .ok_or_else(|| FfiFailure::new(HwStatus::InvalidArgument, "output must not be null"))?;
+        let (has_ipv6, ipv6_prefix_length, ipv6_address) = match runtime.config.interface.address_v6 {
+            Some(v6) => (1, v6.prefix_len(), v6.addr().octets()),
+            None => (0, 0, [0; 16]),
+        };
         *output = HwInterfaceConfig {
             address: runtime.config.interface.address.addr().octets(),
             prefix_length: runtime.config.interface.address.prefix_len(),
@@ -841,6 +853,10 @@ pub unsafe extern "C" fn hw_runtime_get_interface_config(
             },
             mtu: runtime.config.interface.mtu,
             listen: endpoint_to_ffi(runtime.config.interface.listen),
+            has_ipv6,
+            ipv6_prefix_length,
+            reserved: [0; 2],
+            ipv6_address,
         };
         Ok(())
     })
@@ -866,11 +882,13 @@ pub unsafe extern "C" fn hw_runtime_visit_routes(
         for configured_route in runtime.router.routes() {
             let peer = &configured_route.peer;
             let configured_endpoint = peer.configured_endpoint.to_string();
+            let (family, network) = ip_net_to_ffi(configured_route.prefix);
             let route = HwRouteConfig {
-                network: configured_route.prefix.network().octets(),
+                family,
                 prefix_length: configured_route.prefix.prefix_len(),
                 route_kind: 1,
-                reserved: [0; 2],
+                reserved: 0,
+                network,
                 endpoint: endpoint_to_ffi(peer.endpoint),
                 persistent_keepalive: peer.persistent_keepalive,
                 udp_rebind_after: peer.udp_rebind_after,
@@ -888,11 +906,13 @@ pub unsafe extern "C" fn hw_runtime_visit_routes(
         for configured_route in runtime.router.excluded_routes() {
             let peer = &configured_route.peer;
             let configured_endpoint = peer.configured_endpoint.to_string();
+            let (family, network) = ip_net_to_ffi(configured_route.prefix);
             let route = HwRouteConfig {
-                network: configured_route.prefix.network().octets(),
+                family,
                 prefix_length: configured_route.prefix.prefix_len(),
                 route_kind: 2,
-                reserved: [0; 2],
+                reserved: 0,
+                network,
                 endpoint: endpoint_to_ffi(peer.endpoint),
                 persistent_keepalive: peer.persistent_keepalive,
                 udp_rebind_after: peer.udp_rebind_after,
@@ -947,6 +967,20 @@ pub unsafe extern "C" fn hw_runtime_visit_peer_stats(
         }
         Ok(())
     })
+}
+
+fn ip_net_to_ffi(net: ipnet::IpNet) -> (u8, [u8; 16]) {
+    let mut bytes = [0u8; 16];
+    match net {
+        ipnet::IpNet::V4(v4) => {
+            bytes[..4].copy_from_slice(&v4.network().octets());
+            (4, bytes)
+        }
+        ipnet::IpNet::V6(v6) => {
+            bytes.copy_from_slice(&v6.network().octets());
+            (6, bytes)
+        }
+    }
 }
 
 fn endpoint_to_ffi(endpoint: SocketAddr) -> HwEndpoint {

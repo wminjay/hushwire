@@ -20,18 +20,23 @@ struct HushWireIPv6Status {
   }
 
   func needsAttention(tunnelReady: Bool, fullTunnel: Bool) -> Bool {
-    tunnelReady && fullTunnel && (!active || policy != .blocked)
+    tunnelReady && fullTunnel && (!active || (policy != .blocked && policy != .tunneled))
   }
 
-  func description(tunnelReady: Bool, fullTunnel: Bool) -> String {
+  func description(
+    tunnelReady: Bool,
+    fullTunnel: Bool,
+    expectsTunneledIPv6: Bool = false
+  ) -> String {
     guard tunnelReady else {
+      if expectsTunneledIPv6 { return "连接后双栈转发（尚未生效）" }
       return fullTunnel ? "连接后阻断（尚未生效）" : "未接管（系统网络）"
     }
-    guard active, let policy else { return "未确认阻断状态" }
+    guard active, let policy else { return "未确认 IPv6 状态" }
     switch policy {
     case .blocked: return "已阻断（不转发）"
     case .bypassed: return fullTunnel ? "未阻断：仍可能直连" : "未接管（直连）"
-    case .tunneled: return "扩展报告 IPv6 转发，非当前预期策略"
+    case .tunneled: return "已加密转发（双栈隧道）"
     }
   }
 }

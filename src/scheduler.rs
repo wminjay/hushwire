@@ -321,6 +321,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "recovery-client".into(),
                 address: "10.77.99.2/30".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:32002".parse().unwrap(),
                 transport: TransportConfig::Udp,
                 mtu: 1280,

@@ -32,6 +32,20 @@ enum HushWireRoutePolicy: String, CaseIterable, Identifiable, Sendable {
   var requiresAuthenticatedPreflight: Bool { self != .hostRoutesOnly }
 }
 
+enum HushWireIPv6Policy: String, Sendable {
+  case blocked
+  case tunneled
+  case bypassed
+
+  static func current(
+    for routePolicy: HushWireRoutePolicy,
+    hasIPv6Tunnel: Bool = false
+  ) -> Self {
+    if hasIPv6Tunnel { return .tunneled }
+    return routePolicy == .fullTunnel ? .blocked : .bypassed
+  }
+}
+
 struct HushWireNetworkPolicy: Equatable, Sendable {
   static let routePolicyKey = "routePolicy"
   static let dnsServersKey = "dnsServers"
@@ -61,17 +75,25 @@ struct HushWireNetworkPolicy: Equatable, Sendable {
       throw HushWireCoreError.operation("/32 主机路由模式不会修改 DNS；请清空 DNS 服务器。")
     }
     for server in normalizedServers {
-      guard let address = IPv4Address(server) else {
-        throw HushWireCoreError.operation("DNS 服务器必须是 IPv4 地址：\(server)")
-      }
-      let bytes = Array(address.rawValue)
-      guard
-        bytes.count == 4,
-        bytes[0] != 0,
-        bytes[0] < 224,
-        bytes != [255, 255, 255, 255]
-      else {
-        throw HushWireCoreError.operation("DNS 服务器地址不可用：\(server)")
+      if let address = IPv4Address(server) {
+        let bytes = Array(address.rawValue)
+        guard
+          bytes.count == 4,
+          bytes[0] != 0,
+          bytes[0] < 224,
+          bytes != [255, 255, 255, 255]
+        else {
+          throw HushWireCoreError.operation("DNS 服务器地址不可用：\(server)")
+        }
+      } else if let address = IPv6Address(server) {
+        let bytes = Array(address.rawValue)
+        let isUnspecified = bytes.allSatisfy { $0 == 0 }
+        let isMulticast = bytes.first == 0xff
+        guard bytes.count == 16, !isUnspecified, !isMulticast else {
+          throw HushWireCoreError.operation("DNS 服务器地址不可用：\(server)")
+        }
+      } else {
+        throw HushWireCoreError.operation("DNS 服务器必须是有效的 IPv4 或 IPv6 地址：\(server)")
       }
     }
 
@@ -156,6 +178,38 @@ struct HushWireIPv4RouteSpec: Equatable, Hashable, Sendable {
   }
 }
 
+struct HushWireIPv6RouteSpec: Equatable, Hashable, Sendable {
+  let network: String
+  let prefixLength: UInt8
+
+  var cidr: String { "\(network)/\(prefixLength)" }
+
+  func contains(_ address: String) -> Bool {
+    guard
+      prefixLength <= 128,
+      let routeAddress = IPv6Address(network),
+      let targetAddress = IPv6Address(address)
+    else { return false }
+    let routeBytes = Array(routeAddress.rawValue)
+    let targetBytes = Array(targetAddress.rawValue)
+    guard routeBytes.count == 16, targetBytes.count == 16 else { return false }
+    let fullBytes = Int(prefixLength / 8)
+    let remainingBits = Int(prefixLength % 8)
+    for i in 0..<fullBytes {
+      if routeBytes[i] != targetBytes[i] { return false }
+    }
+    if remainingBits > 0 {
+      let mask = UInt8(0xff) << (8 - remainingBits)
+      if (routeBytes[fullBytes] & mask) != (targetBytes[fullBytes] & mask) { return false }
+    }
+    return true
+  }
+
+  func contains(_ route: HushWireIPv6RouteSpec) -> Bool {
+    prefixLength <= route.prefixLength && contains(route.network)
+  }
+}
+
 struct HushWireConfigurationSummary: Equatable, Sendable {
   let interface: String
   let transport: String
@@ -167,6 +221,33 @@ struct HushWireConfigurationSummary: Equatable, Sendable {
   let resolvedEndpoints: [String]
   let routePolicy: HushWireRoutePolicy
   let dnsServers: [String]
+  let ipv6Policy: HushWireIPv6Policy
+
+  init(
+    interface: String,
+    transport: String,
+    mtu: UInt16,
+    peerCount: Int,
+    routes: [String],
+    directRoutes: [String],
+    endpoints: [String],
+    resolvedEndpoints: [String],
+    routePolicy: HushWireRoutePolicy,
+    dnsServers: [String],
+    ipv6Policy: HushWireIPv6Policy? = nil
+  ) {
+    self.interface = interface
+    self.transport = transport
+    self.mtu = mtu
+    self.peerCount = peerCount
+    self.routes = routes
+    self.directRoutes = directRoutes
+    self.endpoints = endpoints
+    self.resolvedEndpoints = resolvedEndpoints
+    self.routePolicy = routePolicy
+    self.dnsServers = dnsServers
+    self.ipv6Policy = ipv6Policy ?? HushWireIPv6Policy.current(for: routePolicy)
+  }
 
   var routeDescription: String {
     guard routes.count > 6 else { return routes.joined(separator: ", ") }
@@ -196,6 +277,9 @@ struct HushWireConfigurationPlan: Equatable {
   let summary: HushWireConfigurationSummary
   let includedRoutes: [HushWireIPv4RouteSpec]
   let excludedRoutes: [HushWireIPv4RouteSpec]
+  let ipv6Policy: HushWireIPv6Policy
+  let ipv6IncludedRoutes: [HushWireIPv6RouteSpec]
+  let ipv6ExcludedRoutes: [HushWireIPv6RouteSpec]
   let dnsServers: [String]
 
   /// Routes rendered into `NEIPv4Settings`.
@@ -214,6 +298,19 @@ struct HushWireConfigurationPlan: Equatable {
       return [
         HushWireIPv4RouteSpec(network: "0.0.0.0", prefixLength: 1),
         HushWireIPv4RouteSpec(network: "128.0.0.0", prefixLength: 1),
+      ]
+    }
+  }
+
+  /// Routes rendered into `NEIPv6Settings` when dual-stack tunneling is active.
+  var packetTunnelIPv6IncludedRoutes: [HushWireIPv6RouteSpec] {
+    ipv6IncludedRoutes.flatMap { route in
+      guard route.prefixLength == 0 else {
+        return [route]
+      }
+      return [
+        HushWireIPv6RouteSpec(network: "::", prefixLength: 1),
+        HushWireIPv6RouteSpec(network: "8000::", prefixLength: 1),
       ]
     }
   }
@@ -248,12 +345,19 @@ enum HushWireConfigurationPolicy {
     networkPolicy: HushWireNetworkPolicy
   ) throws -> HushWireConfigurationPlan {
     let tunnelRouteMetadata = routes.filter { $0.routeKind == .included }
-    // IPv6's minimum link MTU applies to the sink interface too. Never
-    // silently remove IPv6 protection or raise the user's IPv4 MTU instead.
-    if networkPolicy.routePolicy == .fullTunnel, interface.mtu < 1280 {
-      throw HushWireCoreError.operation("全局模式的 IPv6 阻断接口要求 MTU 至少为 1280。")
+    let ipv4TunnelMetadata = tunnelRouteMetadata.filter { $0.family == 4 }
+    let ipv6TunnelMetadata = tunnelRouteMetadata.filter { $0.family == 6 }
+    let hasIPv6Tunnel = interface.ipv6Address != nil && !ipv6TunnelMetadata.isEmpty
+    if !ipv6TunnelMetadata.isEmpty && interface.ipv6Address == nil {
+      throw HushWireCoreError.operation("配置包含 IPv6 allowed_ips，请在 [interface] 中设置 address_v6。")
+    }
+    // IPv6's minimum link MTU applies to both sink and dual-stack interfaces.
+    if (networkPolicy.routePolicy == .fullTunnel || hasIPv6Tunnel), interface.mtu < 1280 {
+      throw HushWireCoreError.operation("全局模式或 IPv6 双栈隧道要求 MTU 至少为 1280。")
     }
     let configuredExclusionMetadata = routes.filter { $0.routeKind == .excluded }
+    let ipv4ExclusionMetadata = configuredExclusionMetadata.filter { $0.family == 4 }
+    let ipv6ExclusionMetadata = configuredExclusionMetadata.filter { $0.family == 6 }
     guard !tunnelRouteMetadata.isEmpty else {
       throw HushWireCoreError.operation("配置没有 Peer 路由。")
     }
@@ -268,32 +372,48 @@ enum HushWireConfigurationPolicy {
         "直连例外最多接受 \(maximumExcludedRouteCount) 条 excluded_ips。"
       )
     }
-    let configuredExclusions = configuredExclusionMetadata.map {
+    let configuredExclusions = ipv4ExclusionMetadata.map {
       HushWireIPv4RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
+    }
+    let configuredIPv6Exclusions = ipv6ExclusionMetadata.map {
+      HushWireIPv6RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
     }
 
     let includedRoutes: [HushWireIPv4RouteSpec]
     let excludedRoutes: [HushWireIPv4RouteSpec]
+    let ipv6IncludedRoutes: [HushWireIPv6RouteSpec]
+    let ipv6ExcludedRoutes: [HushWireIPv6RouteSpec]
+    let ipv6Policy = HushWireIPv6Policy.current(
+      for: networkPolicy.routePolicy,
+      hasIPv6Tunnel: hasIPv6Tunnel
+    )
     switch networkPolicy.routePolicy {
     case .hostRoutesOnly:
-      guard configuredExclusions.isEmpty else {
+      guard configuredExclusions.isEmpty && configuredIPv6Exclusions.isEmpty else {
         throw HushWireCoreError.operation("主机路由模式不接受 excluded_ips。")
       }
-      guard tunnelRouteMetadata.allSatisfy({ $0.prefixLength == 32 }) else {
+      guard
+        ipv4TunnelMetadata.allSatisfy({ $0.prefixLength == 32 })
+          && ipv6TunnelMetadata.allSatisfy({ $0.prefixLength == 128 })
+      else {
         throw HushWireCoreError.operation(
-          "主机路由模式只接受 /32，不接受子网或默认路由。"
+          "主机路由模式只接受 /32 或 /128，不接受子网或默认路由。"
         )
       }
-      includedRoutes = tunnelRouteMetadata.map {
+      includedRoutes = ipv4TunnelMetadata.map {
         HushWireIPv4RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
+      }
+      ipv6IncludedRoutes = ipv6TunnelMetadata.map {
+        HushWireIPv6RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
       }
       let endpointHosts = Set(
         tunnelRouteMetadata.filter { $0.endpoint.family == 4 }.map { $0.endpoint.host }
       )
-      guard !tunnelRouteMetadata.contains(where: { endpointHosts.contains($0.network) }) else {
+      guard !ipv4TunnelMetadata.contains(where: { endpointHosts.contains($0.network) }) else {
         throw HushWireCoreError.operation("主机路由不能与 Peer endpoint 相同，否则会形成路由环路。")
       }
       excludedRoutes = []
+      ipv6ExcludedRoutes = []
 
     case .splitRoutes:
       guard tunnelRouteMetadata.count <= maximumSplitRouteCount else {
@@ -303,7 +423,7 @@ enum HushWireConfigurationPolicy {
       }
       guard tunnelRouteMetadata.allSatisfy({ $0.prefixLength > 0 }) else {
         throw HushWireCoreError.operation(
-          "自定义分流不接受 0.0.0.0/0；如需默认路由请选择默认走隧道。"
+          "自定义分流不接受 0.0.0.0/0 或 ::/0；如需默认路由请选择默认走隧道。"
         )
       }
       let route = try validateProtectedPolicy(
@@ -311,19 +431,28 @@ enum HushWireConfigurationPolicy {
         routes: routes,
         policyName: "自定义分流"
       )
-      includedRoutes = tunnelRouteMetadata.map {
+      includedRoutes = ipv4TunnelMetadata.map {
         HushWireIPv4RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
+      }
+      ipv6IncludedRoutes = ipv6TunnelMetadata.map {
+        HushWireIPv6RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
       }
       excludedRoutes = try protectedExclusions(
         configuredExclusions,
         endpoint: route.endpoint.host,
         coveredBy: includedRoutes
       )
+      ipv6ExcludedRoutes = try protectedIPv6Exclusions(
+        configuredIPv6Exclusions,
+        coveredBy: ipv6IncludedRoutes
+      )
       try validateDNS(
         networkPolicy.dnsServers,
         endpoint: route.endpoint.host,
         coveredBy: includedRoutes,
-        excludedBy: excludedRoutes
+        excludedBy: excludedRoutes,
+        ipv6CoveredBy: ipv6IncludedRoutes,
+        ipv6ExcludedBy: ipv6ExcludedRoutes
       )
 
     case .fullTunnel:
@@ -332,13 +461,21 @@ enum HushWireConfigurationPolicy {
           "默认隧道最多接受 \(maximumSplitRouteCount) 条 allowed_ips。"
         )
       }
-      let defaultRoutes = tunnelRouteMetadata.filter {
+      let defaultRoutes = ipv4TunnelMetadata.filter {
         $0.network == "0.0.0.0" && $0.prefixLength == 0
       }
       guard defaultRoutes.count == 1 else {
         throw HushWireCoreError.operation(
-          "默认隧道 v1 要求恰好一条 0.0.0.0/0；更具体的 allowed_ips 可覆盖较宽的 excluded_ips。"
+          "默认隧道要求恰好一条 0.0.0.0/0；更具体的 allowed_ips 可覆盖较宽的 excluded_ips。"
         )
+      }
+      if hasIPv6Tunnel {
+        let ipv6Defaults = ipv6TunnelMetadata.filter { $0.prefixLength == 0 }
+        guard ipv6Defaults.count == 1 else {
+          throw HushWireCoreError.operation(
+            "全局模式下开启 IPv6 双栈隧道时，allowed_ips 需包含 ::/0，避免公网 IPv6 泄漏。"
+          )
+        }
       }
       let route = defaultRoutes[0]
       _ = try validateProtectedPolicy(
@@ -346,19 +483,28 @@ enum HushWireConfigurationPolicy {
         routes: routes,
         policyName: "默认隧道"
       )
-      includedRoutes = tunnelRouteMetadata.map {
+      includedRoutes = ipv4TunnelMetadata.map {
         HushWireIPv4RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
+      }
+      ipv6IncludedRoutes = ipv6TunnelMetadata.map {
+        HushWireIPv6RouteSpec(network: $0.network, prefixLength: $0.prefixLength)
       }
       excludedRoutes = try protectedExclusions(
         configuredExclusions,
         endpoint: route.endpoint.host,
         coveredBy: includedRoutes
       )
+      ipv6ExcludedRoutes = try protectedIPv6Exclusions(
+        configuredIPv6Exclusions,
+        coveredBy: ipv6IncludedRoutes
+      )
       try validateDNS(
         networkPolicy.dnsServers,
         endpoint: route.endpoint.host,
         coveredBy: includedRoutes,
-        excludedBy: excludedRoutes
+        excludedBy: excludedRoutes,
+        ipv6CoveredBy: ipv6IncludedRoutes,
+        ipv6ExcludedBy: ipv6ExcludedRoutes
       )
     }
 
@@ -366,21 +512,25 @@ enum HushWireConfigurationPolicy {
     let endpoints = Array(Set(routes.map(\.endpointDescription))).sorted()
     let resolvedEndpoints = Array(Set(routes.map { $0.endpoint.displayString })).sorted()
     let summary = HushWireConfigurationSummary(
-      interface: interface.cidr,
+      interface: interface.displayCIDR,
       transport: interface.transport.title,
       mtu: interface.mtu,
       peerCount: peerNames.count,
       routes: tunnelRouteMetadata.map(\.cidr),
-      directRoutes: excludedRoutes.map(\.cidr),
+      directRoutes: excludedRoutes.map(\.cidr) + ipv6ExcludedRoutes.map(\.cidr),
       endpoints: endpoints,
       resolvedEndpoints: resolvedEndpoints,
       routePolicy: networkPolicy.routePolicy,
-      dnsServers: networkPolicy.dnsServers
+      dnsServers: networkPolicy.dnsServers,
+      ipv6Policy: ipv6Policy
     )
     return HushWireConfigurationPlan(
       summary: summary,
       includedRoutes: includedRoutes,
       excludedRoutes: excludedRoutes,
+      ipv6Policy: ipv6Policy,
+      ipv6IncludedRoutes: ipv6IncludedRoutes,
+      ipv6ExcludedRoutes: ipv6ExcludedRoutes,
       dnsServers: networkPolicy.dnsServers
     )
   }
@@ -429,23 +579,88 @@ enum HushWireConfigurationPolicy {
     _ dnsServers: [String],
     endpoint: String,
     coveredBy includedRoutes: [HushWireIPv4RouteSpec],
-    excludedBy excludedRoutes: [HushWireIPv4RouteSpec]
+    excludedBy excludedRoutes: [HushWireIPv4RouteSpec],
+    ipv6CoveredBy ipv6IncludedRoutes: [HushWireIPv6RouteSpec] = [],
+    ipv6ExcludedBy ipv6ExcludedRoutes: [HushWireIPv6RouteSpec] = []
   ) throws {
     guard !dnsServers.contains(endpoint) else {
       throw HushWireCoreError.operation("DNS 服务器不能与被排除的 Peer endpoint 相同。")
     }
-    for server in dnsServers where !includedRoutes.contains(where: { $0.contains(server) }) {
+    for server in dnsServers {
+      if IPv6Address(server) != nil {
+        guard ipv6IncludedRoutes.contains(where: { $0.contains(server) }) else {
+          throw HushWireCoreError.operation(
+            "IPv6 DNS 服务器 \(server) 不在 IPv6 allowed_ips 内；为避免 DNS 中断，已拒绝配置。"
+          )
+        }
+        guard
+          isIPv6RoutedToTunnel(
+            server,
+            includedRoutes: ipv6IncludedRoutes,
+            excludedRoutes: ipv6ExcludedRoutes
+          )
+        else {
+          throw HushWireCoreError.operation(
+            "IPv6 DNS 服务器 \(server) 位于 excluded_ips 直连例外内；为避免 DNS 走错路径，已拒绝配置。"
+          )
+        }
+      } else {
+        guard includedRoutes.contains(where: { $0.contains(server) }) else {
+          throw HushWireCoreError.operation(
+            "DNS 服务器 \(server) 不在 allowed_ips 内；为避免 DNS 中断，已拒绝配置。"
+          )
+        }
+        guard
+          isRoutedToTunnel(
+            server,
+            includedRoutes: includedRoutes,
+            excludedRoutes: excludedRoutes
+          )
+        else {
+          throw HushWireCoreError.operation(
+            "DNS 服务器 \(server) 位于 excluded_ips 直连例外内；为避免 DNS 走错路径，已拒绝配置。"
+          )
+        }
+      }
+    }
+  }
+
+  private static func protectedIPv6Exclusions(
+    _ configuredExclusions: [HushWireIPv6RouteSpec],
+    coveredBy includedRoutes: [HushWireIPv6RouteSpec]
+  ) throws -> [HushWireIPv6RouteSpec] {
+    for exclusion in configuredExclusions
+    where !includedRoutes.contains(where: { $0.contains(exclusion) }) {
       throw HushWireCoreError.operation(
-        "DNS 服务器 \(server) 不在 allowed_ips 内；为避免 DNS 中断，已拒绝配置。"
+        "IPv6 直连例外 \(exclusion.cidr) 不在 allowed_ips 内。"
       )
     }
-    for server in dnsServers
-    where !isRoutedToTunnel(server, includedRoutes: includedRoutes, excludedRoutes: excludedRoutes)
-    {
-      throw HushWireCoreError.operation(
-        "DNS 服务器 \(server) 位于 excluded_ips 直连例外内；为避免 DNS 走错路径，已拒绝配置。"
-      )
+    return configuredExclusions.sorted { left, right in
+      if left.prefixLength != right.prefixLength {
+        return left.prefixLength > right.prefixLength
+      }
+      return left.network < right.network
     }
+  }
+
+  private static func isIPv6RoutedToTunnel(
+    _ address: String,
+    includedRoutes: [HushWireIPv6RouteSpec],
+    excludedRoutes: [HushWireIPv6RouteSpec]
+  ) -> Bool {
+    guard
+      let includedPrefixLength =
+        includedRoutes
+        .filter({ $0.contains(address) })
+        .map(\.prefixLength)
+        .max()
+    else { return false }
+    let excludedPrefixLength =
+      excludedRoutes
+      .filter { $0.contains(address) }
+      .map(\.prefixLength)
+      .max()
+    return excludedPrefixLength.map { includedPrefixLength > $0 } ?? true
   }
 
   private static func protectedExclusions(

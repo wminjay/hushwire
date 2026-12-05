@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define HW_CORE_ABI_VERSION 3u
+#define HW_CORE_ABI_VERSION 4u
 #define HW_ERROR_MESSAGE_CAPACITY 512u
 
 typedef int32_t HWStatus;
@@ -42,13 +42,18 @@ typedef struct {
   uint8_t transport; /* 1 for UDP, 2 for TCP. */
   uint16_t mtu;
   HWEndpoint listen;
+  uint8_t has_ipv6; /* 0 when IPv4-only, 1 when ipv6_address is set. */
+  uint8_t ipv6_prefix_length;
+  uint8_t reserved[2];
+  uint8_t ipv6_address[16];
 } HWInterfaceConfig;
 
 typedef struct {
-  uint8_t network[4];
+  uint8_t family; /* 4 for IPv4, 6 for IPv6. */
   uint8_t prefix_length;
   uint8_t route_kind; /* 1 for included, 2 for direct-route exclusion. */
-  uint8_t reserved[2];
+  uint8_t reserved;
+  uint8_t network[16]; /* IPv4 in first 4 bytes, IPv6 in all 16 bytes. */
   HWEndpoint endpoint;
   uint16_t persistent_keepalive;
   uint16_t udp_rebind_after;

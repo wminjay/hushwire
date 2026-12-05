@@ -5,7 +5,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::str::FromStr;
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -25,6 +25,9 @@ pub struct Config {
 pub struct InterfaceConfig {
     pub name: String,
     pub address: Ipv4Net,
+    /// Optional IPv6 tunnel interface address for dual-stack IPv6 tunneling.
+    #[serde(default)]
+    pub address_v6: Option<Ipv6Net>,
     pub listen: SocketAddr,
     #[serde(default)]
     pub transport: TransportConfig,
@@ -57,12 +60,12 @@ pub enum TransportConfig {
 pub struct PeerConfig {
     pub name: String,
     pub endpoint: PeerEndpoint,
-    pub allowed_ips: Vec<Ipv4Net>,
+    pub allowed_ips: Vec<IpNet>,
     /// Direct-route rules covered by this peer's `allowed_ips`. Rules use
     /// longest-prefix matching, so a more-specific allowed prefix can opt a
     /// host back into the tunnel; an exact-length exclusion wins the tie.
     #[serde(default)]
-    pub excluded_ips: Vec<Ipv4Net>,
+    pub excluded_ips: Vec<IpNet>,
     /// Base64-encoded 32-byte pre-shared key (authentication factor).
     pub psk: String,
     /// Base64-encoded 32-byte static public key of this peer (for Noise handshake).
@@ -231,11 +234,15 @@ pub enum ConfigError {
     #[error("peer {0} has no allowed_ips")]
     PeerWithoutAllowedIps(String),
     #[error("peer {peer} contains duplicate excluded_ips entry {prefix}")]
-    DuplicateExcludedIp { peer: String, prefix: Ipv4Net },
+    DuplicateExcludedIp { peer: String, prefix: IpNet },
     #[error("peer {peer} excludes {prefix}, but no allowed_ips entry covers it")]
-    ExcludedIpNotCovered { peer: String, prefix: Ipv4Net },
-    #[error("peer {0} cannot exclude 0.0.0.0/0")]
+    ExcludedIpNotCovered { peer: String, prefix: IpNet },
+    #[error("peer {0} cannot exclude a default route (0.0.0.0/0 or ::/0)")]
     ExcludedDefaultRoute(String),
+    #[error("peer {0} configures IPv6 allowed_ips, but [interface].address_v6 is not set")]
+    Ipv6RequiresInterfaceAddress(String),
+    #[error("IPv6 requires tunnel MTU of at least 1280, got {0}")]
+    Ipv6MtuTooSmall(u16),
     #[error("mtu must be at least 576, got {0}")]
     MtuTooSmall(u16),
     #[error("gateway lan_interface cannot be empty")]
@@ -326,6 +333,15 @@ impl Config {
             return Err(ConfigError::MtuTooSmall(self.interface.mtu));
         }
 
+        let has_ipv6 = self.interface.address_v6.is_some()
+            || self
+                .peer
+                .iter()
+                .any(|peer| peer.allowed_ips.iter().any(|net| matches!(net, IpNet::V6(_))));
+        if has_ipv6 && self.interface.mtu < 1280 {
+            return Err(ConfigError::Ipv6MtuTooSmall(self.interface.mtu));
+        }
+
         if let Some(gateway) = &self.gateway {
             let lan_interface = gateway.lan_interface.trim();
             if lan_interface.is_empty() {
@@ -373,6 +389,14 @@ impl Config {
             }
             if peer.allowed_ips.is_empty() {
                 return Err(ConfigError::PeerWithoutAllowedIps(peer.name.clone()));
+            }
+            if peer
+                .allowed_ips
+                .iter()
+                .any(|prefix| matches!(prefix, IpNet::V6(_)))
+                && self.interface.address_v6.is_none()
+            {
+                return Err(ConfigError::Ipv6RequiresInterfaceAddress(peer.name.clone()));
             }
             let mut exclusions = HashSet::new();
             for prefix in &peer.excluded_ips {
@@ -489,6 +513,7 @@ mod tests {
         InterfaceConfig {
             name: "utun10".to_string(),
             address: "10.77.0.1/24".parse().unwrap(),
+            address_v6: None,
             listen: "127.0.0.1:27777".parse().unwrap(),
             transport: TransportConfig::Udp,
             mtu: 1280,

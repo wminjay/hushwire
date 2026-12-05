@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use hushwire::config::Config;
 use hushwire::engine::{Engine, EngineAction, EngineEvent, EngineOutput, HandshakeRole};
-use hushwire::packet::Ipv4Packet;
+use hushwire::packet::IpPacket;
 use hushwire::router::Router;
 use hushwire::scheduler::{EngineScheduler, SchedulerEvent};
 use hushwire::transport;
@@ -38,7 +38,13 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
 
     let mut firewall = if exit_node {
         let subnet = firewall::subnet_cidr(&config.interface.address);
-        let mut fw = firewall::FirewallManager::new(config.interface.name.clone(), subnet);
+        let subnet_v6 = config
+            .interface
+            .address_v6
+            .as_ref()
+            .map(firewall::subnet_v6_cidr);
+        let mut fw =
+            firewall::FirewallManager::new(config.interface.name.clone(), subnet, subnet_v6);
         fw.setup()?;
         Some(fw)
     } else {
@@ -121,7 +127,7 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
                 warn!(bytes = size, "dropping short packet-info frame from TUN");
                 continue;
             };
-            let ipv4 = match Ipv4Packet::parse(frame) {
+            let ip = match IpPacket::parse(frame) {
                 Ok(packet) => packet,
                 Err(error) => {
                     warn!(%error, bytes = size, "dropping non-routable TUN packet");
@@ -155,9 +161,9 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
                             debug!(
                                 peer = %peer_name,
                                 endpoint = %endpoint,
-                                src = %ipv4.source(),
-                                dst = %ipv4.destination(),
-                                proto = ipv4.protocol(),
+                                src = %ip.source(),
+                                dst = %ip.destination(),
+                                proto = ip.protocol(),
                                 bytes = frame.len(),
                                 "forwarded IP packet to transport"
                             );
@@ -224,14 +230,14 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
                         source,
                         packet,
                     } => {
-                        let ipv4 = Ipv4Packet::parse(&packet)
-                            .expect("packet engine emitted an invalid IPv4 packet");
+                        let ip = IpPacket::parse(&packet)
+                            .expect("packet engine emitted an invalid IP packet");
                         debug!(
                             source = %source,
                             peer = %peer_name,
-                            src = %ipv4.source(),
-                            dst = %ipv4.destination(),
-                            proto = ipv4.protocol(),
+                            src = %ip.source(),
+                            dst = %ip.destination(),
+                            proto = ip.protocol(),
                             bytes = packet.len(),
                             "received authenticated transport packet for TUN"
                         );
@@ -498,6 +504,11 @@ fn create_tun(config: &Config) -> anyhow::Result<TunDevice> {
     let mut device = tun::create(&tun_config)
         .with_context(|| format!("failed to create TUN interface {}", config.interface.name))?;
     let packet_information = device.has_packet_information();
+
+    if let Some(address_v6) = config.interface.address_v6 {
+        configure_tun_ipv6(&config.interface.name, address_v6)?;
+    }
+
     let (reader, writer) = device.split();
 
     Ok(TunDevice {
@@ -505,6 +516,38 @@ fn create_tun(config: &Config) -> anyhow::Result<TunDevice> {
         writer,
         packet_information,
     })
+}
+
+fn configure_tun_ipv6(tun_name: &str, address_v6: ipnet::Ipv6Net) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let cidr = address_v6.to_string();
+        let status = std::process::Command::new("ip")
+            .args(["-6", "addr", "add", &cidr, "dev", tun_name])
+            .status()
+            .with_context(|| format!("running ip -6 addr add {cidr} dev {tun_name}"))?;
+        if !status.success() {
+            anyhow::bail!("ip -6 addr add {cidr} dev {tun_name} failed");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let addr = address_v6.addr().to_string();
+        let prefix = address_v6.prefix_len().to_string();
+        let status = std::process::Command::new("ifconfig")
+            .args([tun_name, "inet6", &addr, "prefixlen", &prefix, "alias"])
+            .status()
+            .with_context(|| format!("running ifconfig {tun_name} inet6 {addr}/{prefix}"))?;
+        if !status.success() {
+            anyhow::bail!("ifconfig {tun_name} inet6 {addr}/{prefix} failed");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (tun_name, address_v6);
+        anyhow::bail!("configuring IPv6 on TUN is not implemented on this OS");
+    }
+    Ok(())
 }
 
 fn strip_packet_information(frame: &[u8], packet_information: bool) -> Option<&[u8]> {
@@ -524,7 +567,11 @@ fn add_packet_information<'a>(
         return frame;
     }
 
-    let header = (libc::AF_INET as u32).to_be_bytes();
+    let family = match frame.first().map(|byte| byte >> 4) {
+        Some(6) => libc::AF_INET6 as u32,
+        _ => libc::AF_INET as u32,
+    };
+    let header = family.to_be_bytes();
     output[..PACKET_INFO_SIZE].copy_from_slice(&header);
     output[PACKET_INFO_SIZE..PACKET_INFO_SIZE + frame.len()].copy_from_slice(frame);
     &output[..PACKET_INFO_SIZE + frame.len()]

@@ -167,11 +167,15 @@ enum HushWireMacProfileInspector {
   static func inferRoutePolicy(from routes: [HushWireRouteMetadata]) -> HushWireRoutePolicy {
     let included = routes.filter { $0.routeKind == .included }
     let hasDefaultRoute = included.contains {
-      $0.network == "0.0.0.0" && $0.prefixLength == 0
+      ($0.family == 4 && $0.network == "0.0.0.0" && $0.prefixLength == 0)
+        || ($0.family == 6 && $0.prefixLength == 0)
     }
     if hasDefaultRoute { return .fullTunnel }
     let hasExcludedRoutes = routes.contains { $0.routeKind == .excluded }
-    if !hasExcludedRoutes && !included.isEmpty && included.allSatisfy({ $0.prefixLength == 32 }) {
+    let allHostRoutes = included.allSatisfy {
+      ($0.family == 4 && $0.prefixLength == 32) || ($0.family == 6 && $0.prefixLength == 128)
+    }
+    if !hasExcludedRoutes && !included.isEmpty && allHostRoutes {
       return .hostRoutesOnly
     }
     return .splitRoutes

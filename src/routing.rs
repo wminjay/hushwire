@@ -68,15 +68,30 @@ impl RouteManager {
         }
 
         for route in router.routes() {
-            if route.prefix.prefix_len() == 0 {
-                // Full-tunnel: split default route to avoid replacing it directly.
-                info!(peer = %route.peer.name, endpoint = %route.peer.endpoint, "installing full-tunnel routes");
-                self.add_tun_route("0.0.0.0/1")?;
-                self.add_tun_route("128.0.0.0/1")?;
-            } else if route.prefix.prefix_len() == 32 {
-                self.add_tun_route(&format!("{}/32", route.prefix.addr()))?;
-            } else {
-                self.add_tun_route(&route.prefix.to_string())?;
+            match route.prefix {
+                ipnet::IpNet::V4(v4) => {
+                    if v4.prefix_len() == 0 {
+                        // Full-tunnel: split default route to avoid replacing it directly.
+                        info!(peer = %route.peer.name, endpoint = %route.peer.endpoint, "installing IPv4 full-tunnel routes");
+                        self.add_tun_route("0.0.0.0/1")?;
+                        self.add_tun_route("128.0.0.0/1")?;
+                    } else if v4.prefix_len() == 32 {
+                        self.add_tun_route(&format!("{}/32", v4.addr()))?;
+                    } else {
+                        self.add_tun_route(&v4.to_string())?;
+                    }
+                }
+                ipnet::IpNet::V6(v6) => {
+                    if v6.prefix_len() == 0 {
+                        info!(peer = %route.peer.name, endpoint = %route.peer.endpoint, "installing IPv6 full-tunnel routes");
+                        self.add_tun_route("::/1")?;
+                        self.add_tun_route("8000::/1")?;
+                    } else if v6.prefix_len() == 128 {
+                        self.add_tun_route(&format!("{}/128", v6.addr()))?;
+                    } else {
+                        self.add_tun_route(&v6.to_string())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -127,12 +142,27 @@ impl RouteManager {
         Ok(())
     }
 
-    fn add_prefix_exception(&mut self, prefix: &ipnet::Ipv4Net) -> anyhow::Result<()> {
+    fn add_prefix_exception(&mut self, prefix: &ipnet::IpNet) -> anyhow::Result<()> {
         let spec = prefix.to_string();
-        let probe = if prefix.prefix_len() == 32 {
-            prefix.network()
-        } else {
-            std::net::Ipv4Addr::from(u32::from(prefix.network()).saturating_add(1))
+        let probe: IpAddr = match prefix {
+            ipnet::IpNet::V4(v4) => {
+                if v4.prefix_len() == 32 {
+                    IpAddr::V4(v4.network())
+                } else {
+                    IpAddr::V4(std::net::Ipv4Addr::from(
+                        u32::from(v4.network()).saturating_add(1),
+                    ))
+                }
+            }
+            ipnet::IpNet::V6(v6) => {
+                if v6.prefix_len() == 128 {
+                    IpAddr::V6(v6.network())
+                } else {
+                    IpAddr::V6(std::net::Ipv6Addr::from(
+                        u128::from(v6.network()).saturating_add(1),
+                    ))
+                }
+            }
         };
         let (gateway, dev) = get_route_info(&probe.to_string())
             .with_context(|| format!("determine physical route before excluding {spec}"))?;
@@ -172,10 +202,23 @@ pub fn cleanup_routes(routes: &[InstalledRoute]) {
 // Linux implementations
 // ------------------------------------------------------------------
 
+fn is_ipv6_spec(spec: &str) -> bool {
+    spec.contains(':')
+}
+
+#[cfg(target_os = "linux")]
+fn ip_family_flag(spec: &str) -> &'static str {
+    if is_ipv6_spec(spec) {
+        "-6"
+    } else {
+        "-4"
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("ip")
-        .args(["route", "add", prefix, "dev", dev])
+        .args([ip_family_flag(prefix), "route", "add", prefix, "dev", dev])
         .status()
         .context("running ip route add")?;
     if !status.success() {
@@ -186,13 +229,26 @@ fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn del_tun_route(prefix: &str, dev: &str) -> anyhow::Result<()> {
-    delete_linux_route(&["route", "del", prefix, "dev", dev], prefix, Some(dev))
+    delete_linux_route(
+        &[ip_family_flag(prefix), "route", "del", prefix, "dev", dev],
+        prefix,
+        Some(dev),
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn add_host_route_via(host: &str, gateway: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("ip")
-        .args(["route", "add", host, "via", gateway, "dev", dev])
+        .args([
+            ip_family_flag(host),
+            "route",
+            "add",
+            host,
+            "via",
+            gateway,
+            "dev",
+            dev,
+        ])
         .status()
         .context("running ip route add host via")?;
     if !status.success() {
@@ -204,7 +260,7 @@ fn add_host_route_via(host: &str, gateway: &str, dev: &str) -> anyhow::Result<()
 #[cfg(target_os = "linux")]
 fn add_host_route_dev(host: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("ip")
-        .args(["route", "add", host, "dev", dev])
+        .args([ip_family_flag(host), "route", "add", host, "dev", dev])
         .status()
         .context("running ip route add host dev")?;
     if !status.success() {
@@ -216,7 +272,16 @@ fn add_host_route_dev(host: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn add_prefix_route_via(prefix: &str, gateway: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("ip")
-        .args(["route", "add", prefix, "via", gateway, "dev", dev])
+        .args([
+            ip_family_flag(prefix),
+            "route",
+            "add",
+            prefix,
+            "via",
+            gateway,
+            "dev",
+            dev,
+        ])
         .status()
         .context("running ip route add excluded prefix via")?;
     if !status.success() {
@@ -228,7 +293,7 @@ fn add_prefix_route_via(prefix: &str, gateway: &str, dev: &str) -> anyhow::Resul
 #[cfg(target_os = "linux")]
 fn add_prefix_route_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("ip")
-        .args(["route", "add", prefix, "dev", dev])
+        .args([ip_family_flag(prefix), "route", "add", prefix, "dev", dev])
         .status()
         .context("running ip route add excluded prefix dev")?;
     if !status.success() {
@@ -239,12 +304,16 @@ fn add_prefix_route_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn del_prefix_exception(prefix: &str, dev: &str) -> anyhow::Result<()> {
-    delete_linux_route(&["route", "del", prefix, "dev", dev], prefix, Some(dev))
+    delete_linux_route(
+        &[ip_family_flag(prefix), "route", "del", prefix, "dev", dev],
+        prefix,
+        Some(dev),
+    )
 }
 
 #[cfg(target_os = "linux")]
 pub fn del_host_route(host: &str) -> anyhow::Result<()> {
-    delete_linux_route(&["route", "del", host], host, None)
+    delete_linux_route(&[ip_family_flag(host), "route", "del", host], host, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -301,7 +370,7 @@ fn linux_route_exists(prefix: &str, dev: Option<&str>) -> anyhow::Result<bool> {
     // `ip route show ... dev <tun>` itself can fail even though cleanup has
     // reached the desired state.
     let output = Command::new("ip")
-        .args(["route", "show", prefix])
+        .args([ip_family_flag(prefix), "route", "show", prefix])
         .output()
         .context("running ip route show after delete")?;
     if !output.status.success() {
@@ -333,7 +402,7 @@ fn route_line_uses_dev(line: &str, expected: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn get_route_info(dst: &str) -> anyhow::Result<(Option<String>, String)> {
     let output = Command::new("ip")
-        .args(["route", "get", dst])
+        .args([ip_family_flag(dst), "route", "get", dst])
         .output()
         .context("running ip route get")?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -361,9 +430,18 @@ fn get_route_info(dst: &str) -> anyhow::Result<(Option<String>, String)> {
 // ------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
+fn macos_family_flag(spec: &str) -> &'static str {
+    if is_ipv6_spec(spec) {
+        "-inet6"
+    } else {
+        "-inet"
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", "-net", prefix, "-interface", dev])
+        .args(["add", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
         .status()
         .context("running route add")?;
     if !status.success() {
@@ -375,7 +453,7 @@ fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn del_tun_route(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["delete", "-net", prefix, "-interface", dev])
+        .args(["delete", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
         .status()
         .context("running route delete")?;
     if !status.success() {
@@ -387,7 +465,7 @@ pub fn del_tun_route(prefix: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn add_host_route_via(host: &str, gateway: &str, _dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", "-host", host, gateway])
+        .args(["add", macos_family_flag(host), "-host", host, gateway])
         .status()
         .context("running route add host")?;
     if !status.success() {
@@ -399,7 +477,7 @@ fn add_host_route_via(host: &str, gateway: &str, _dev: &str) -> anyhow::Result<(
 #[cfg(target_os = "macos")]
 fn add_host_route_dev(host: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", "-host", host, "-interface", dev])
+        .args(["add", macos_family_flag(host), "-host", host, "-interface", dev])
         .status()
         .context("running route add host via interface")?;
     if !status.success() {
@@ -411,7 +489,7 @@ fn add_host_route_dev(host: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn add_prefix_route_via(prefix: &str, gateway: &str, _dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", "-net", prefix, gateway])
+        .args(["add", macos_family_flag(prefix), "-net", prefix, gateway])
         .status()
         .context("running route add excluded prefix")?;
     if !status.success() {
@@ -423,7 +501,7 @@ fn add_prefix_route_via(prefix: &str, gateway: &str, _dev: &str) -> anyhow::Resu
 #[cfg(target_os = "macos")]
 fn add_prefix_route_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", "-net", prefix, "-interface", dev])
+        .args(["add", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
         .status()
         .context("running route add excluded prefix via interface")?;
     if !status.success() {
@@ -435,7 +513,7 @@ fn add_prefix_route_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn del_prefix_exception(prefix: &str, _dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["delete", "-net", prefix])
+        .args(["delete", macos_family_flag(prefix), "-net", prefix])
         .status()
         .context("running route delete excluded prefix")?;
     if !status.success() {
@@ -447,7 +525,7 @@ fn del_prefix_exception(prefix: &str, _dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn del_host_route(host: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["delete", "-host", host])
+        .args(["delete", macos_family_flag(host), "-host", host])
         .status()
         .context("running route delete host")?;
     if !status.success() {
@@ -459,7 +537,7 @@ pub fn del_host_route(host: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn get_route_info(dst: &str) -> anyhow::Result<(Option<String>, String)> {
     let output = Command::new("route")
-        .args(["-n", "get", dst])
+        .args(["-n", "get", macos_family_flag(dst), dst])
         .output()
         .context("running route -n get")?;
     let text = String::from_utf8_lossy(&output.stdout);

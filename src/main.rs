@@ -5,7 +5,7 @@ mod process;
 mod routing;
 mod tunnel;
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -46,12 +46,12 @@ enum Command {
     Route {
         #[arg(short, long)]
         config: PathBuf,
-        destination: Ipv4Addr,
+        destination: IpAddr,
     },
     Explain {
         #[arg(short, long)]
         config: PathBuf,
-        destination: Ipv4Addr,
+        destination: IpAddr,
     },
     PlanRoutes {
         #[arg(short, long)]
@@ -215,7 +215,7 @@ fn genkey() {
     println!("# Put the peer's PublicKey in their [[peer]] section.");
 }
 
-fn explain_route(config: &Config, router: &Router, destination: Ipv4Addr) {
+fn explain_route(config: &Config, router: &Router, destination: IpAddr) {
     println!("Config: {}", config.interface.name);
     println!("Destination: {destination}");
     println!("Local tunnel address: {}", config.interface.address.addr());

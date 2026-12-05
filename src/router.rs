@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use ipnet::Ipv4Net;
+use ipnet::IpNet;
 use thiserror::Error;
 use x25519_dalek::PublicKey;
 
@@ -13,7 +13,7 @@ pub struct Peer {
     pub name: String,
     pub endpoint: std::net::SocketAddr,
     pub configured_endpoint: crate::config::PeerEndpoint,
-    pub excluded_ips: Vec<Ipv4Net>,
+    pub excluded_ips: Vec<IpNet>,
     pub psk: [u8; 32],
     /// Peer's static public key (x25519) for Noise handshake.
     pub public_key: PublicKey,
@@ -24,13 +24,13 @@ pub struct Peer {
 
 #[derive(Clone, Debug)]
 pub struct Route {
-    pub prefix: Ipv4Net,
+    pub prefix: IpNet,
     pub peer: Arc<Peer>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExcludedRoute {
-    pub prefix: Ipv4Net,
+    pub prefix: IpNet,
     pub peer: Arc<Peer>,
 }
 
@@ -44,7 +44,7 @@ pub struct Router {
 pub enum RouterError {
     #[error("route {prefix} is configured for both {first_peer} and {second_peer}")]
     DuplicatePrefix {
-        prefix: Ipv4Net,
+        prefix: IpNet,
         first_peer: String,
         second_peer: String,
     },
@@ -95,7 +95,7 @@ impl Router {
         })
     }
 
-    pub fn lookup(&self, destination: Ipv4Addr) -> Option<&Route> {
+    pub fn lookup(&self, destination: IpAddr) -> Option<&Route> {
         self.routes.iter().find(|route| {
             if !route.prefix.contains(&destination) {
                 return false;
@@ -105,7 +105,7 @@ impl Router {
                 .excluded_ips
                 .iter()
                 .filter(|prefix| prefix.contains(&destination))
-                .map(Ipv4Net::prefix_len)
+                .map(IpNet::prefix_len)
                 .max();
             most_specific_exclusion
                 .map(|excluded_prefix_length| route.prefix.prefix_len() > excluded_prefix_length)
@@ -121,20 +121,18 @@ impl Router {
         &self.excluded_routes
     }
 
-    /// Return one representative peer for each transport endpoint whose IPv4
+    /// Return one representative peer for each transport endpoint whose IP
     /// address would itself be captured by the configured tunnel routes.
     pub fn endpoint_exception_peers(&self) -> Vec<&Peer> {
         let mut seen = HashSet::<IpAddr>::new();
         let mut peers = Vec::new();
         for route in &self.routes {
             let peer = route.peer.as_ref();
-            let IpAddr::V4(endpoint_ip) = peer.endpoint.ip() else {
-                continue;
-            };
+            let endpoint_ip = peer.endpoint.ip();
             if peer.endpoint.port() == 0 || endpoint_ip.is_unspecified() {
                 continue;
             }
-            if self.lookup(endpoint_ip).is_some() && seen.insert(peer.endpoint.ip()) {
+            if self.lookup(endpoint_ip).is_some() && seen.insert(endpoint_ip) {
                 peers.push(peer);
             }
         }
@@ -168,6 +166,7 @@ fn peer_from_config(config: &PeerConfig, transport: TransportConfig) -> Result<P
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use crate::config::InterfaceConfig;
 
     use super::*;
@@ -178,6 +177,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -192,7 +192,7 @@ mod tests {
 
         let router = Router::new(&config).expect("router");
         let route = router
-            .lookup(Ipv4Addr::new(10, 77, 0, 2))
+            .lookup(Ipv4Addr::new(10, 77, 0, 2).into())
             .expect("matching route");
 
         assert_eq!(route.peer.name, "specific");
@@ -205,6 +205,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -215,7 +216,7 @@ mod tests {
         };
 
         let router = Router::new(&config).expect("router");
-        assert!(router.lookup(Ipv4Addr::new(8, 8, 8, 8)).is_none());
+        assert!(router.lookup(Ipv4Addr::new(8, 8, 8, 8).into()).is_none());
     }
 
     #[test]
@@ -224,6 +225,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -241,12 +243,12 @@ mod tests {
         let routes = router.routes();
         assert_eq!(routes.len(), 2);
 
-        let in_tunnel = router.lookup(Ipv4Addr::new(10, 77, 0, 5)).expect("first");
+        let in_tunnel = router.lookup(Ipv4Addr::new(10, 77, 0, 5).into()).expect("first");
         assert_eq!(in_tunnel.peer.name, "hub");
         assert_eq!(in_tunnel.prefix, "10.77.0.0/24".parse().unwrap());
 
         let remote = router
-            .lookup(Ipv4Addr::new(192, 168, 50, 99))
+            .lookup(Ipv4Addr::new(192, 168, 50, 99).into())
             .expect("second");
         assert_eq!(remote.peer.name, "hub");
         assert_eq!(remote.prefix, "192.168.50.0/24".parse().unwrap());
@@ -258,6 +260,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -269,7 +272,7 @@ mod tests {
 
         let router = Router::new(&config).expect("router");
         assert!(router.routes().is_empty());
-        assert!(router.lookup(Ipv4Addr::new(10, 77, 0, 2)).is_none());
+        assert!(router.lookup(Ipv4Addr::new(10, 77, 0, 2).into()).is_none());
     }
 
     #[test]
@@ -278,6 +281,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -330,6 +334,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -353,6 +358,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -392,6 +398,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -423,6 +430,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -467,6 +475,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -521,6 +530,7 @@ mod tests {
             interface: InterfaceConfig {
                 name: "utun10".to_string(),
                 address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: None,
                 listen: "127.0.0.1:27777".parse().unwrap(),
                 transport: Default::default(),
                 mtu: 1280,
@@ -532,5 +542,46 @@ mod tests {
 
         let router = Router::new(&config).expect("router");
         assert!(router.endpoint_exception_peers().is_empty());
+    }
+
+    #[test]
+    fn routes_ipv6_prefixes_and_exclusions_independently_from_ipv4() {
+        let mut home = peer_multi(
+            "home",
+            &["0.0.0.0/0", "::/0", "2001:db8:1::1/128"],
+            "192.0.2.10:11063",
+        );
+        home.excluded_ips = vec!["2001:db8:1::/48".parse().unwrap()];
+        let config = Config {
+            interface: InterfaceConfig {
+                name: "utun10".to_string(),
+                address: "10.77.0.1/24".parse().unwrap(),
+                address_v6: Some("fd77:6875:7368::1/64".parse().unwrap()),
+                listen: "127.0.0.1:27777".parse().unwrap(),
+                transport: Default::default(),
+                mtu: 1280,
+                private_key: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=".to_string(),
+            },
+            gateway: None,
+            peer: vec![home],
+        };
+
+        let router = Router::new(&config).expect("router");
+        assert!(router
+            .lookup("2606:4700:4700::1111".parse::<IpAddr>().unwrap())
+            .is_some());
+        assert!(router
+            .lookup("2001:db8:1::2".parse::<IpAddr>().unwrap())
+            .is_none());
+        assert_eq!(
+            router
+                .lookup("2001:db8:1::1".parse::<IpAddr>().unwrap())
+                .unwrap()
+                .prefix,
+            "2001:db8:1::1/128".parse().unwrap()
+        );
+        assert!(router
+            .lookup("8.8.8.8".parse::<IpAddr>().unwrap())
+            .is_some());
     }
 }

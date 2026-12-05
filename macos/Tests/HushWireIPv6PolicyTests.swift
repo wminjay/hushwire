@@ -142,6 +142,53 @@ final class HushWireMacIPv6PolicyTests: XCTestCase {
     }
   }
 
+  func testDualStackFullTunnelConfiguresRealIPv6SettingsAndAllowsIPv6Packets() throws {
+    let configuration = """
+      [interface]
+      name = "ipv6-dualstack-test"
+      address = "10.77.99.2/24"
+      address_v6 = "fd77:6875:7368::2/64"
+      listen = "0.0.0.0:0"
+      transport = "udp"
+      mtu = 1280
+      private_key = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI="
+      [[peer]]
+      name = "test-peer"
+      endpoint = "192.0.2.10:27777"
+      allowed_ips = ["0.0.0.0/0", "::/0"]
+      excluded_ips = ["2001:db8:1::/48"]
+      psk = "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M="
+      public_key = "REREREREREREREREREREREREREREREREREREREREREQ="
+      persistent_keepalive = 5
+      udp_rebind_after = 15
+      """
+    let runtime = try HushWireCoreRuntime(configuration: Data(configuration.utf8))
+    let interface = try runtime.interfaceMetadata()
+    let routes = try runtime.routes()
+    let networkPolicy = try HushWireNetworkPolicy(
+      routePolicy: .fullTunnel,
+      dnsServers: ["1.1.1.1", "2606:4700:4700::1111"]
+    )
+    let plan = try HushWireConfigurationPolicy.plan(
+      interface: interface, routes: routes, networkPolicy: networkPolicy)
+    XCTAssertEqual(plan.ipv6Policy, .tunneled)
+    let settings = HushWirePacketTunnelSettings.make(
+      interface: interface, routes: routes, plan: plan)
+    let ipv6 = try XCTUnwrap(settings.ipv6Settings)
+    XCTAssertEqual(ipv6.addresses, ["fd77:6875:7368::2"])
+    XCTAssertEqual(ipv6.networkPrefixLengths, [128])
+    XCTAssertEqual(ipv6.includedRoutes?.map(\.destinationAddress), ["::", "8000::"])
+    XCTAssertEqual(ipv6.includedRoutes?.map(\.destinationNetworkPrefixLength), [1, 1])
+    XCTAssertEqual(ipv6.excludedRoutes?.map(\.destinationAddress), ["2001:db8:1::"])
+    XCTAssertEqual(ipv6.excludedRoutes?.map(\.destinationNetworkPrefixLength), [48])
+    XCTAssertEqual(settings.dnsSettings?.servers, ["1.1.1.1", "2606:4700:4700::1111"])
+
+    var filter = HushWirePacketFamilyFilter(allowIPv6: true)
+    XCTAssertTrue(filter.shouldSubmitToCore(family: AF_INET6, byteCount: 1280))
+    XCTAssertTrue(filter.shouldSubmitToCore(family: AF_INET, byteCount: 100))
+    XCTAssertEqual(filter.ipv6DroppedPackets, 0)
+  }
+
   func testIPv6IsDroppedAndCountedInsteadOfSubmittedToCore() {
     var filter = HushWirePacketFamilyFilter()
     XCTAssertFalse(filter.shouldSubmitToIPv4Core(family: AF_INET6, byteCount: 1280))
@@ -165,13 +212,21 @@ final class HushWireMacIPv6StatusTests: XCTestCase {
   }
 
   func testOldAndUnknownProvidersNeverClaimProtection() {
-    for policy in ["bypassed", "unknown", "tunneled"] {
+    for policy in ["bypassed", "unknown"] {
       let state = HushWireIPv6Status(providerStatus: [
         "running": true, "ipv6PolicyActive": true, "ipv6Policy": policy,
       ])
       XCTAssertTrue(state.needsAttention(tunnelReady: true, fullTunnel: true))
       XCTAssertFalse(state.description(tunnelReady: true, fullTunnel: true).contains("已阻断"))
     }
+    let tunneled = HushWireIPv6Status(providerStatus: [
+      "running": true, "ipv6PolicyActive": true, "ipv6Policy": "tunneled",
+    ])
+    XCTAssertFalse(tunneled.needsAttention(tunnelReady: true, fullTunnel: true))
+    XCTAssertEqual(
+      tunneled.description(tunnelReady: true, fullTunnel: true, expectsTunneledIPv6: true),
+      "已加密转发（双栈隧道）"
+    )
   }
 
   func testRunningProviderConfirmsProtectionAndDropCounts() {
@@ -206,7 +261,7 @@ enum MacIPv6PolicyTestRunner {
     suite.addTest(HushWireMacIPv6PolicyTests.defaultTestSuite)
     suite.addTest(HushWireMacIPv6StatusTests.defaultTestSuite)
     suite.run()
-    guard let result = suite.testRun, result.executionCount == 14, result.hasSucceeded else {
+    guard let result = suite.testRun, result.executionCount == 15, result.hasSucceeded else {
       exit(1)
     }
   }

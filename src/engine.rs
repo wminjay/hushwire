@@ -16,7 +16,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::auth;
 use crate::config::{self, Config};
 use crate::noise::{self, Session};
-use crate::packet::{Ipv4Packet, PacketError};
+use crate::packet::{IpPacket, PacketError};
 use crate::router::{Peer, Router, RouterError};
 use crate::state::{PeerState, PeerStats};
 
@@ -245,6 +245,21 @@ impl SessionManager {
         remote_handshake_id: &[u8; auth::SESSION_ID_SIZE],
         passive_peer: bool,
     ) -> bool {
+        self.accept_inbound_initiation_with_roaming(
+            peer_name,
+            remote_handshake_id,
+            passive_peer,
+            false,
+        )
+    }
+
+    pub fn accept_inbound_initiation_with_roaming(
+        &self,
+        peer_name: &str,
+        remote_handshake_id: &[u8; auth::SESSION_ID_SIZE],
+        passive_peer: bool,
+        roamed_source: bool,
+    ) -> bool {
         let mut state = self.inner.lock().unwrap();
         if state
             .pending_init
@@ -253,8 +268,18 @@ impl SessionManager {
         {
             state.pending_init.remove(peer_name);
         }
-        if passive_peer && state.inbound_recovery_preference.remove(peer_name) {
+        // A passive peer (e.g., a server with endpoint 0.0.0.0:0) only knows a
+        // previously learned NAT mapping. When it has no active session or the
+        // authenticated msg1 arrives from a new source address/port, its local
+        // pending_init is targeting a stale/dead mapping and must never block
+        // the live reconnecting client for 30 seconds.
+        if passive_peer
+            && (roamed_source
+                || !state.sessions.contains_key(peer_name)
+                || state.inbound_recovery_preference.remove(peer_name))
+        {
             state.pending_init.remove(peer_name);
+            state.inbound_recovery_preference.remove(peer_name);
             return true;
         }
         let Some(local) = state.pending_init.get(peer_name) else {
@@ -532,8 +557,8 @@ impl Engine {
         packet: &[u8],
         now: Instant,
     ) -> Result<EngineOutput, EngineError> {
-        let ipv4 = Ipv4Packet::parse(packet)?;
-        let Some(route) = self.router.lookup(ipv4.destination()) else {
+        let ip = IpPacket::parse(packet)?;
+        let Some(route) = self.router.lookup(ip.destination()) else {
             return Ok(EngineOutput::default());
         };
 
@@ -598,11 +623,21 @@ impl Engine {
                     return Ok(output);
                 };
 
-                if !self.sessions.accept_inbound_initiation(
+                let passive_peer = self
+                    .peer(&peer_name)
+                    .is_some_and(|peer| !usable_peer_endpoint(peer.endpoint));
+                let roamed_source = passive_peer
+                    && self
+                        .peers
+                        .snapshot()
+                        .get(&peer_name)
+                        .and_then(|stats| stats.current_endpoint)
+                        .is_some_and(|previous| previous != source);
+                if !self.sessions.accept_inbound_initiation_with_roaming(
                     &peer_name,
                     &handshake_id,
-                    self.peer(&peer_name)
-                        .is_some_and(|peer| !usable_peer_endpoint(peer.endpoint)),
+                    passive_peer,
+                    roamed_source,
                 ) {
                     return Ok(output);
                 }
@@ -700,7 +735,7 @@ impl Engine {
                     auth::MsgType::Data => {
                         self.peers
                             .record_rx(&peer_name, source, decrypted.payload.len());
-                        Ipv4Packet::parse(&decrypted.payload)?;
+                        IpPacket::parse(&decrypted.payload)?;
                         output.actions.push(EngineAction::WriteIpPacket {
                             peer_name,
                             source,
@@ -934,6 +969,7 @@ mod engine_tests {
             interface: InterfaceConfig {
                 name: test.name.to_string(),
                 address: test.address.parse().unwrap(),
+                address_v6: None,
                 listen: test.listen,
                 transport: TransportConfig::Udp,
                 mtu: 1280,
@@ -1117,7 +1153,7 @@ mod engine_tests {
     }
 
     #[test]
-    fn engine_rejects_non_ipv4_platform_packets_without_side_effects() {
+    fn engine_rejects_unsupported_ip_versions_and_ignores_unrouted_ipv6() {
         let private_a = [0x41; 32];
         let private_b = [0x42; 32];
         let public_b = PublicKey::from(&StaticSecret::from(private_b)).to_bytes();
@@ -1134,12 +1170,123 @@ mod engine_tests {
         }))
         .unwrap();
         let ipv6_header = [0x60_u8; 40];
+        let output = engine
+            .process_outbound_ip(&ipv6_header, Instant::now())
+            .expect("unrouted IPv6 packet should be ignored cleanly");
+        assert!(output.actions.is_empty());
 
+        let bad_version = [0x50_u8; 40];
         assert!(matches!(
-            engine.process_outbound_ip(&ipv6_header, Instant::now()),
-            Err(EngineError::Packet(PacketError::NotIpv4(6)))
+            engine.process_outbound_ip(&bad_version, Instant::now()),
+            Err(EngineError::Packet(PacketError::UnsupportedVersion(5)))
         ));
         assert!(engine.peer_stats().is_empty());
+    }
+
+    #[test]
+    fn two_engines_exchange_ipv6_packets_in_memory() {
+        let private_a = [0x61; 32];
+        let private_b = [0x62; 32];
+        let public_a = PublicKey::from(&StaticSecret::from(private_a)).to_bytes();
+        let public_b = PublicKey::from(&StaticSecret::from(private_b)).to_bytes();
+        let endpoint_a: SocketAddr = "127.0.0.1:31301".parse().unwrap();
+        let endpoint_b: SocketAddr = "127.0.0.1:31302".parse().unwrap();
+        let psk = [0x63; 32];
+
+        let mut cfg_a = config(TestConfig {
+            name: "v6-a",
+            address: "10.77.83.1/30",
+            listen: endpoint_a,
+            private_key: private_a,
+            peer_name: "b",
+            peer_address: "10.77.83.2/32",
+            peer_endpoint: endpoint_b,
+            peer_public_key: public_b,
+            psk,
+        });
+        cfg_a.interface.address_v6 = Some("fd77:6875:7368::1/64".parse().unwrap());
+        cfg_a.peer[0]
+            .allowed_ips
+            .push("fd77:6875:7368::2/128".parse().unwrap());
+
+        let mut cfg_b = config(TestConfig {
+            name: "v6-b",
+            address: "10.77.83.2/30",
+            listen: endpoint_b,
+            private_key: private_b,
+            peer_name: "a",
+            peer_address: "10.77.83.1/32",
+            peer_endpoint: endpoint_a,
+            peer_public_key: public_a,
+            psk,
+        });
+        cfg_b.interface.address_v6 = Some("fd77:6875:7368::2/64".parse().unwrap());
+        cfg_b.peer[0]
+            .allowed_ips
+            .push("fd77:6875:7368::1/128".parse().unwrap());
+
+        let engine_a = Engine::new(&cfg_a).unwrap();
+        let engine_b = Engine::new(&cfg_b).unwrap();
+        let now = Instant::now();
+
+        let (_, _, msg1, _) = take_send(engine_a.initiate_handshake("b", now).unwrap());
+        let (_, _, msg2, _) = take_send(
+            engine_b
+                .process_inbound_transport(&msg1, endpoint_a, now)
+                .unwrap(),
+        );
+        let (_, _, confirm, _) = take_send(
+            engine_a
+                .process_inbound_transport(&msg2, endpoint_b, now)
+                .unwrap(),
+        );
+        engine_b
+            .process_inbound_transport(&confirm, endpoint_a, now)
+            .unwrap();
+
+        let mut ipv6_packet = [0u8; 48];
+        ipv6_packet[0] = 0x60;
+        ipv6_packet[5] = 8; // payload len
+        ipv6_packet[6] = 58; // ICMPv6
+        ipv6_packet[7] = 64;
+        let src: std::net::Ipv6Addr = "fd77:6875:7368::1".parse().unwrap();
+        let dst: std::net::Ipv6Addr = "fd77:6875:7368::2".parse().unwrap();
+        ipv6_packet[8..24].copy_from_slice(&src.octets());
+        ipv6_packet[24..40].copy_from_slice(&dst.octets());
+
+        let (_, _, encrypted, _) =
+            take_send(engine_a.process_outbound_ip(&ipv6_packet, now).unwrap());
+        let received = engine_b
+            .process_inbound_transport(&encrypted, endpoint_a, now)
+            .unwrap();
+        assert_eq!(received.actions.len(), 1);
+        match &received.actions[0] {
+            EngineAction::WriteIpPacket { packet, .. } => assert_eq!(packet.as_slice(), ipv6_packet),
+            other => panic!("expected WriteIpPacket, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn passive_peer_accepts_reconnecting_or_roaming_client_despite_smaller_local_id() {
+        let server_secret = StaticSecret::from([0x71; 32]);
+        let client_public = PublicKey::from(&StaticSecret::from([0x72; 32]));
+        let psk = [0x73; 32];
+        let sessions = SessionManager::new();
+        let now = Instant::now();
+
+        // Server initiates toward a stale client NAT mapping while having no active session.
+        let _ = sessions
+            .start_or_retry_handshake("client", &server_secret, &client_public, &psk, now)
+            .unwrap()
+            .unwrap();
+        // Even with the largest possible remote handshake ID, passive peer without an active
+        // session must immediately accept the reconnecting client's authenticated msg1.
+        assert!(sessions.accept_inbound_initiation_with_roaming(
+            "client",
+            &[0xff; auth::SESSION_ID_SIZE],
+            true,
+            false
+        ));
     }
 
     #[test]

@@ -103,7 +103,9 @@ struct SystemExtensionContentView: View {
       Button("允许并连接") { controller.confirmConnectionConsent() }
     } message: {
       Text(
-        "默认 IPv4 流量将通过 HushWire，IPv6 请求将被阻断。IPv4 直连例外和服务器地址保持直连；断开后恢复系统网络。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。\n\n记住对此配置的授权，后续连接不再询问；配置或 DNS 变化后需要重新确认。"
+        controller.configurationSummary?.ipv6Policy == .tunneled
+          ? "默认 IPv4 与 IPv6 流量都将通过 HushWire 加密隧道转发。直连例外和服务器地址保持直连；断开后恢复系统网络。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。\n\n记住对此配置的授权，后续连接不再询问；配置或 DNS 变化后需要重新确认。"
+          : "默认 IPv4 流量将通过 HushWire，IPv6 请求将被阻断。IPv4 直连例外和服务器地址保持直连；断开后恢复系统网络。DNS：\(controller.configurationSummary?.dnsDescription ?? "保持系统 DNS")。\n\n记住对此配置的授权，后续连接不再询问；配置或 DNS 变化后需要重新确认。"
       )
     }
     .confirmationDialog(
@@ -471,7 +473,9 @@ struct SystemExtensionContentView: View {
       .accessibilityIdentifier("connection.failure")
     }
 
-    if controller.isFullTunnelSelected && controller.selectedProfile != nil {
+    if (controller.isFullTunnelSelected || controller.configurationSummary?.ipv6Policy == .tunneled)
+      && controller.selectedProfile != nil
+    {
       MacClientCard(inset: 14, spacing: 6) {
         HStack(spacing: 8) {
           Image(systemName: ipv6Warning ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
@@ -480,7 +484,9 @@ struct SystemExtensionContentView: View {
             .font(MacClientStyle.heading)
             .foregroundStyle(ipv6Warning ? MacClientStyle.warningText : MacClientStyle.primary)
           Spacer()
-          if controller.providerReady && controller.ipv6Status.active {
+          if controller.providerReady && controller.ipv6Status.active
+            && controller.ipv6Status.policy == .blocked
+          {
             Text(ipv6DropDescription)
               .font(MacClientStyle.monoSmall)
               .foregroundStyle(MacClientStyle.muted)
@@ -488,8 +494,10 @@ struct SystemExtensionContentView: View {
         }
         Text(
           ipv6Warning
-            ? "请在诊断页更新系统扩展，并断开重连。当前不能确认 IPv6 防绕行保护。"
-            : "全局连接期间阻断 IPv6（不转发），断开后自动恢复系统网络。"
+            ? "请在诊断页更新系统扩展，并断开重连。当前不能确认 IPv6 保护状态。"
+            : (controller.configurationSummary?.ipv6Policy == .tunneled
+              ? "已启用双栈隧道，IPv6 流量与 IPv4 一同加密转发；断开后自动恢复系统网络。"
+              : "全局连接期间阻断 IPv6（不转发），断开后自动恢复系统网络；如需 IPv6 走隧道，可在配置中设置 address_v6 与 ::/0。")
         )
         .font(MacClientStyle.small).foregroundStyle(MacClientStyle.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -740,12 +748,12 @@ struct SystemExtensionContentView: View {
             .disabled(!controller.canEditNetworkPolicy)
 
           MacClientBadge(
-            text: controller.isFullTunnelSelected
-              ? "全局 · IPv6 阻断" : configurationPolicyTitle(controller.selectedRoutePolicy),
-            color: controller.isFullTunnelSelected
+            text: profileModeBadgeTitle,
+            color: (controller.isFullTunnelSelected
+              || controller.configurationSummary?.ipv6Policy == .tunneled)
               ? MacClientStyle.accent : MacClientStyle.secondary
           )
-          .help("路由模式由 TOML 中的 allowed_ips 自动决定")
+          .help("路由与 IPv6 模式由 TOML 中的 address_v6 和 allowed_ips 自动决定")
 
           Menu {
             Group {
@@ -1432,9 +1440,23 @@ struct SystemExtensionContentView: View {
     return statusDetail
   }
 
+  private var profileModeBadgeTitle: String {
+    let base = configurationPolicyTitle(controller.selectedRoutePolicy)
+    if controller.configurationSummary?.ipv6Policy == .tunneled {
+      return "\(base) · IPv4/IPv6 双栈"
+    }
+    if controller.isFullTunnelSelected {
+      return "\(base) · IPv6 阻断"
+    }
+    return base
+  }
+
   private var ipv6Description: String {
     controller.ipv6Status.description(
-      tunnelReady: controller.providerReady, fullTunnel: controller.isFullTunnelSelected)
+      tunnelReady: controller.providerReady,
+      fullTunnel: controller.isFullTunnelSelected,
+      expectsTunneledIPv6: controller.configurationSummary?.ipv6Policy == .tunneled
+    )
   }
 
   private var ipv6Warning: Bool {

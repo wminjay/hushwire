@@ -77,6 +77,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   private var interfaceMetadata: HushWireInterfaceMetadata?
   private var routeMetadata: [HushWireRouteMetadata] = []
   private var networkPolicy = HushWireNetworkPolicy.hostRoutesOnly
+  private var activeIPv6Policy = HushWireIPv6Policy.bypassed
+  private var pendingWakeRecovery = false
+  private var lastPreflightAttemptAt: DispatchTime?
+  private var preflightAttemptCount = 0
   private var lastHandshakeDescription: String?
   private var recoveryDiagnostics = HushWireRecoveryDiagnostics()
   private var pathMonitor: NWPathMonitor?
@@ -292,6 +296,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     workQueue.async { [weak self] in
       guard let self, self.running else { return }
       self.recoveryDiagnostics.record("系统从休眠唤醒")
+      if self.lastPhysicalPathFingerprint?.satisfied == false {
+        self.pendingWakeRecovery = true
+        self.logger.notice(
+          "System woke without an active network path; deferring tunnel recovery until underlay returns"
+        )
+        return
+      }
       self.scheduleNetworkTransitionRecovery(reason: "系统唤醒", immediate: true)
     }
   }
@@ -348,7 +359,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     peerName: String
   ) {
     guard runtime === core, running else { return }
-    packetFlow.writePackets([packet], withProtocols: [NSNumber(value: AF_INET)])
+    let family: Int32 = (packet.first.map { $0 >> 4 } == 6) ? AF_INET6 : AF_INET
+    packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
   }
 
   func coreRuntime(
@@ -401,7 +413,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     recoveryDiagnostics.record("隧道启动")
     let runID = recoveryDiagnostics.runID
     logger.notice("Packet Tunnel starting; run=\(runID.uuidString, privacy: .public)")
-    let monitor = NWPathMonitor()
+    // Exclude `.other` (utun/VPN interfaces) so the monitor tracks only the
+    // real physical underlay path and never reacts to our own tunnel routes.
+    let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
     monitor.pathUpdateHandler = { [weak self] path in
       guard let self, self.pathMonitor != nil, self.recoveryDiagnostics.runID == runID else {
         return
@@ -417,7 +431,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         self.lastPhysicalPathFingerprint = fingerprint
         return
       }
-      guard fingerprint != previous else { return }
+      guard fingerprint != previous || (fingerprint.satisfied && self.pendingWakeRecovery) else {
+        return
+      }
       self.lastPhysicalPathFingerprint = fingerprint
       if !fingerprint.satisfied {
         self.pathRecoveryWorkItem?.cancel()
@@ -427,8 +443,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         }
         return
       }
+      let reason = self.pendingWakeRecovery ? "唤醒后网络恢复" : "底层网络切换"
+      self.pendingWakeRecovery = false
       if self.running {
-        self.scheduleNetworkTransitionRecovery(reason: "底层网络切换", immediate: false)
+        self.scheduleNetworkTransitionRecovery(reason: reason, immediate: false)
       }
     }
     pathMonitor = monitor
@@ -452,6 +470,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
 
   private func performNetworkTransitionRecovery(reason: String) {
     guard running, let core else { return }
+    if lastPhysicalPathFingerprint?.satisfied == false {
+      pendingWakeRecovery = true
+      return
+    }
     let now = DispatchTime.now()
     if let last = lastNetworkRecoveryAt,
       now.uptimeNanoseconds - last.uptimeNanoseconds < 2_000_000_000
@@ -476,8 +498,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         do {
           try runtime.sendKeepaliveProbe(peerName: peerName)
         } catch {
+          let detail = HushWireRedactor.redact(error.localizedDescription)
           self.logger.error(
-            "Failed to send post-transition probe for \(peerName, privacy: .public): \(error.localizedDescription)"
+            "Failed to send post-transition probe for \(peerName, privacy: .public): \(detail, privacy: .public)"
           )
         }
       }
@@ -496,8 +519,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       self.workQueue.async {
         guard self.runtimeGeneration == generation, self.running else { return }
         if let error {
+          let detail = HushWireRedactor.redact(error.localizedDescription)
           self.logger.error(
-            "Reapplying tunnel network settings after \(reason, privacy: .public) failed: \(error.localizedDescription)"
+            "Reapplying tunnel network settings after \(reason, privacy: .public) failed: \(detail, privacy: .public)"
           )
         }
         completeResetAndProbe()
@@ -623,6 +647,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       interfaceMetadata = interface
       routeMetadata = routes
       peerNames = Array(Set(routes.map(\.peerName))).sorted()
+      activeIPv6Policy = configurationPlan.ipv6Policy
+      packetFamilyFilter.allowIPv6 = (configurationPlan.ipv6Policy == .tunneled)
 
       let settings = makeNetworkSettings(
         interface: interface,
@@ -635,6 +661,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
           plan: configurationPlan,
           completionHandler: completionHandler
         )
+        lastPreflightAttemptAt = .now()
+        preflightAttemptCount = 1
         startMaintenanceTimer()
         scheduleProtectedHandshakeTimeout()
         reportConnectionStage("authenticating", "正在等待服务器认证握手（最长 15 秒）；尚未安装路由和 DNS")
@@ -661,6 +689,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       let pending = pendingProtectedActivation
     else { return }
     pendingProtectedActivation = nil
+    lastPreflightAttemptAt = nil
+    preflightAttemptCount = 0
+    pendingWakeRecovery = false
     protectedHandshakeTimeout?.cancel()
     protectedHandshakeTimeout = nil
     logger.info(
@@ -694,8 +725,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         self.running = true
         self.activeNetworkSettings = settings
         self.reportConnectionStage("ready", "隧道网络设置已应用，接口就绪")
-        if HushWireIPv6Policy.current(for: self.networkPolicy.routePolicy) == .blocked {
+        switch plan.ipv6Policy {
+        case .blocked:
           self.recoveryDiagnostics.record("IPv6 默认路由已接管；IPv6 数据包仅丢弃，不转发。断开后恢复系统网络。")
+        case .tunneled:
+          self.recoveryDiagnostics.record("双栈 IPv6 隧道已启用；IPv6 流量将通过加密隧道转发。断开后恢复系统网络。")
+        case .bypassed:
+          break
         }
         self.activatedAt = .now()
         self.reasserting = false
@@ -789,7 +825,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       "configurationInstalled": activeConfiguration != nil,
       "running": running,
       "routePolicy": networkPolicy.routePolicy.rawValue,
-      "ipv6Policy": HushWireIPv6Policy.current(for: networkPolicy.routePolicy).rawValue,
+      "ipv6Policy": activeIPv6Policy.rawValue,
       "ipv6PolicyActive": running,
       "ipv6DroppedPackets": packetFamilyFilter.ipv6DroppedPackets,
       "ipv6DroppedBytes": packetFamilyFilter.ipv6DroppedBytes,
@@ -838,7 +874,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         guard self.running else { return }
         let hadIPv6Drops = self.packetFamilyFilter.ipv6DroppedPackets > 0
         for (packet, protocolNumber) in zip(packets, protocols) {
-          guard self.packetFamilyFilter.shouldSubmitToIPv4Core(
+          guard self.packetFamilyFilter.shouldSubmitToCore(
             family: protocolNumber.int32Value, byteCount: packet.count
           ) else { continue }
           do {
@@ -862,7 +898,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     do {
       try core?.submitInboundTransport(frame, source: source)
     } catch {
-      logger.error("Core rejected inbound transport frame: \(error.localizedDescription)")
+      let detail = HushWireRedactor.redact(error.localizedDescription)
+      logger.error("Core rejected inbound transport frame: \(detail, privacy: .public)")
     }
   }
 
@@ -890,15 +927,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         let core = self.core
       else { return }
       do {
+        if self.pendingProtectedActivation != nil {
+          self.retryPreflightHandshakeIfNeeded(runtime: core)
+        }
         if self.evaluateRecoveryDeadline(runtime: core) { return }
         try core.tick()
         self.refreshDynamicEndpointsIfNeeded(runtime: core)
       } catch {
-        self.logger.error("Session maintenance failed: \(error.localizedDescription)")
+        let detail = HushWireRedactor.redact(error.localizedDescription)
+        self.logger.error("Session maintenance failed: \(detail, privacy: .public)")
       }
     }
     maintenanceTimer = timer
     timer.resume()
+  }
+
+  /// During the 15-second preflight window, rotate the local socket and
+  /// handshake identifier every 3 seconds if no response arrives. This avoids
+  /// spending the entire timeout stuck on a colliding handshake ID or a bad
+  /// NAT port mapping.
+  private func retryPreflightHandshakeIfNeeded(runtime: HushWireCoreRuntime) {
+    guard pendingProtectedActivation != nil, let lastAttempt = lastPreflightAttemptAt else {
+      return
+    }
+    let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - lastAttempt.uptimeNanoseconds
+    guard elapsedNanoseconds >= 3_000_000_000 else { return }
+    lastPreflightAttemptAt = .now()
+    preflightAttemptCount += 1
+    _ = transport?.reset()
+    for peerName in peerNames {
+      do {
+        _ = try runtime.invalidatePeer(peerName: peerName)
+        try runtime.initiateHandshake(peerName: peerName)
+      } catch {
+        let detail = HushWireRedactor.redact(error.localizedDescription)
+        logger.error(
+          "Preflight handshake retry \(self.preflightAttemptCount) failed for \(peerName, privacy: .public): \(detail, privacy: .public)"
+        )
+      }
+    }
+    logger.notice(
+      "Retrying preflight handshake with fresh socket and handshake ID; attempt=\(self.preflightAttemptCount)"
+    )
   }
 
   /// Returns true after terminal failure. Merely changing reasserting or an
@@ -1150,7 +1220,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       connectionError = safeError.localizedDescription
     #endif
     reportConnectionStage("failed", "启动失败：\(safeError.localizedDescription)")
-    logger.error("Packet Tunnel failed to start: \(safeError.localizedDescription)")
+    logger.error(
+      "Packet Tunnel failed to start: \(safeError.localizedDescription, privacy: .public)"
+    )
     tearDownRuntime()
     completionHandler.call(safeError)
   }
@@ -1164,7 +1236,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       connectionError = safeError.localizedDescription
     #endif
     reportConnectionStage("failed", "配置失败：\(safeError.localizedDescription)")
-    logger.error("Packet Tunnel configuration failed: \(safeError.localizedDescription)")
+    logger.error(
+      "Packet Tunnel configuration failed: \(safeError.localizedDescription, privacy: .public)"
+    )
     #if os(iOS)
       UserDefaults.standard.set(
         Date().addingTimeInterval(HushWireTunnelRecoveryPolicy.retryCooldown),
@@ -1202,6 +1276,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     protectedHandshakeTimeout = nil
     let pendingCompletion = pendingProtectedActivation?.completionHandler
     pendingProtectedActivation = nil
+    lastPreflightAttemptAt = nil
+    preflightAttemptCount = 0
+    pendingWakeRecovery = false
     awaitingConfiguration = false
     running = false
     maintenanceTimer?.setEventHandler {}
@@ -1220,6 +1297,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     interfaceMetadata = nil
     routeMetadata = []
     networkPolicy = .hostRoutesOnly
+    activeIPv6Policy = .bypassed
+    packetFamilyFilter = HushWirePacketFamilyFilter()
     lastHandshakeDescription = nil
     activeConfiguration = nil
     #if os(macOS)
