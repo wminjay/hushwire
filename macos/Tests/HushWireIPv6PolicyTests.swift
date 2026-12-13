@@ -48,10 +48,12 @@ final class HushWireMacIPv6PolicyTests: XCTestCase {
     let ipv6 = try XCTUnwrap(settings.ipv6Settings, file: file, line: line)
     XCTAssertEqual(ipv6.addresses, ["fd77:6875:7368::2"], file: file, line: line)
     XCTAssertEqual(ipv6.networkPrefixLengths, [128], file: file, line: line)
-    XCTAssertEqual(ipv6.includedRoutes?.count, 1, file: file, line: line)
-    XCTAssertEqual(ipv6.includedRoutes?.first?.destinationAddress, "::", file: file, line: line)
     XCTAssertEqual(
-      ipv6.includedRoutes?.first?.destinationNetworkPrefixLength, 0, file: file, line: line)
+      ipv6.includedRoutes?.map(\.destinationAddress), ["::", "8000::"],
+      file: file, line: line)
+    XCTAssertEqual(
+      ipv6.includedRoutes?.map(\.destinationNetworkPrefixLength), [1, 1],
+      file: file, line: line)
     XCTAssertEqual(ipv6.excludedRoutes?.count, 0, file: file, line: line)
   }
 
@@ -121,10 +123,11 @@ final class HushWireMacIPv6PolicyTests: XCTestCase {
   func testEnforcementDoesNotEnableMutuallyExclusiveIncludeAllNetworks() throws {
     let configuration = NETunnelProviderProtocol()
     configuration.includeAllNetworks = true
+    configuration.enforceRoutes = true
     configuration.excludeLocalNetworks = true
     HushWireIOSRoutingProtection.apply(to: configuration)
     XCTAssertFalse(configuration.includeAllNetworks)
-    XCTAssertTrue(configuration.enforceRoutes)
+    XCTAssertFalse(configuration.enforceRoutes)
     XCTAssertFalse(configuration.excludeLocalNetworks)
     XCTAssertNoThrow(
       try HushWireIOSRoutingProtection.validate(configuration, routePolicy: .fullTunnel))
@@ -135,7 +138,7 @@ final class HushWireMacIPv6PolicyTests: XCTestCase {
       let configuration = NETunnelProviderProtocol()
       HushWireIOSRoutingProtection.apply(to: configuration)
       if variant == 0 { configuration.includeAllNetworks = true }
-      if variant == 1 { configuration.enforceRoutes = false }
+      if variant == 1 { configuration.enforceRoutes = true }
       if variant == 2 { configuration.excludeLocalNetworks = true }
       XCTAssertThrowsError(
         try HushWireIOSRoutingProtection.validate(configuration, routePolicy: .fullTunnel))

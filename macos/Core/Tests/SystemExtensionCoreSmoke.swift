@@ -228,7 +228,7 @@ enum SystemExtensionCoreSmoke {
     try expectPolicyRejection(
       configurationText,
       networkPolicy: fullTunnelPolicy,
-      containing: "默认隧道 v1"
+      containing: "默认隧道要求恰好一条 0.0.0.0/0"
     )
     try expectPolicyRejection(
       fullTunnelText,
@@ -334,7 +334,7 @@ enum SystemExtensionCoreSmoke {
     try expectNetworkPolicyRejection(
       routePolicy: .fullTunnel,
       dnsServers: ["not-an-ip"],
-      containing: "必须是 IPv4"
+      containing: "必须是有效的 IPv4 或 IPv6"
     )
     try expectProviderPolicyRejection(
       [

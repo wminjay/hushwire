@@ -2,12 +2,16 @@ import Darwin
 import Foundation
 import NetworkExtension
 
-/// Enforce both address families without changing IPv4 excluded_ips semantics.
-/// includeAllNetworks would override enforceRoutes and change reconnection behavior.
+/// Standard longest-prefix-match routing configuration (`enforceRoutes = false`).
+///
+/// Both IPv4 (`0.0.0.0/1` + `128.0.0.0/1`) and IPv6 (`::/1` + `8000::/1`) beat
+/// physical `/0` default routes via LPM, while `excluded_ips` and `/32` peer
+/// endpoints (`>/1`) stay direct and `configd` DHCP / Router Solicitation sockets
+/// bound to physical interfaces (`IP_BOUND_IF`) are never overridden by NECP.
 enum HushWireRoutingProtection {
   static func apply(to configuration: NETunnelProviderProtocol) {
     configuration.includeAllNetworks = false
-    configuration.enforceRoutes = true
+    configuration.enforceRoutes = false
     configuration.excludeLocalNetworks = false
   }
 
@@ -15,16 +19,16 @@ enum HushWireRoutingProtection {
     _ configuration: NETunnelProviderProtocol, routePolicy: HushWireRoutePolicy
   ) throws {
     guard routePolicy == .fullTunnel else { return }
-    guard !configuration.includeAllNetworks, configuration.enforceRoutes,
+    guard !configuration.includeAllNetworks, !configuration.enforceRoutes,
       !configuration.excludeLocalNetworks
     else {
       throw HushWireCoreError.operation(
-        "全局模式需要强制 IPv4/IPv6 路由保护；请在 HushWire 中重新保存 VPN 配置。")
+        "全局模式路由策略需要更新；请在 HushWire 中重新保存 VPN 配置。")
     }
   }
 }
 
-// Preserve existing iOS callers while sharing the same enforcement on macOS.
+// Preserve existing iOS callers while sharing the same routing configuration.
 typealias HushWireIOSRoutingProtection = HushWireRoutingProtection
 
 /// Used by the provider for initial activation AND every endpoint route update.
@@ -57,10 +61,10 @@ enum HushWirePacketTunnelSettings {
     case .tunneled:
       if let ipv6Address = interface.ipv6Address {
         let ipv6 = NEIPv6Settings(addresses: [ipv6Address], networkPrefixLengths: [128])
-        ipv6.includedRoutes = plan.packetTunnelIPv6IncludedRoutes.map {
+        ipv6.includedRoutes = plan.packetTunnelIPv6IncludedRoutes.map { route in
           NEIPv6Route(
-            destinationAddress: $0.network,
-            networkPrefixLength: NSNumber(value: $0.prefixLength)
+            destinationAddress: route.network,
+            networkPrefixLength: NSNumber(value: route.prefixLength)
           )
         }
         ipv6.excludedRoutes = plan.ipv6ExcludedRoutes.map {
@@ -73,8 +77,13 @@ enum HushWirePacketTunnelSettings {
       }
     case .blocked:
       // Local sink address only, NOT an allocated server-side IPv6 tunnel address.
+      // Two /1 routes beat any physical SLAAC ::/0 route via longest-prefix match
+      // while leaving link-local fe80::/64 and multicast ff00::/8 on the NIC.
       let ipv6 = NEIPv6Settings(addresses: ["fd77:6875:7368::2"], networkPrefixLengths: [128])
-      ipv6.includedRoutes = [NEIPv6Route.default()]
+      ipv6.includedRoutes = [
+        NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
+        NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1),
+      ]
       ipv6.excludedRoutes = []
       settings.ipv6Settings = ipv6
     case .bypassed:

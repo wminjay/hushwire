@@ -46,19 +46,71 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
 
   /// In-memory physical path signature used only to detect real underlay
   /// transitions (such as switching from Wi-Fi A to Wi-Fi B). Never logged.
+  ///
+  /// Relies strictly on active non-virtual physical interfaces (`getifaddrs`)
+  /// rather than `NEProvider.defaultPath`, because installing `utun` routes can
+  /// alter `defaultPath` attributes even while `en0` remains unchanged.
   private struct PhysicalPathFingerprint: Equatable {
-    let satisfied: Bool
-    let physicalInterfaces: [String]
-    let gateways: [String]
+    let interfaceAddresses: [String]
 
-    init(_ path: Network.NWPath) {
-      let interfaces = path.availableInterfaces
-        .filter { $0.type != .other && $0.type != .loopback }
-        .map { "\($0.type):\($0.name):\($0.index)" }
-        .sorted()
-      self.satisfied = path.status == .satisfied && !interfaces.isEmpty
-      self.physicalInterfaces = interfaces
-      self.gateways = path.gateways.map { $0.debugDescription }.sorted()
+    init() {
+      self.interfaceAddresses = Self.activePhysicalIPv4Addresses()
+    }
+
+    var satisfied: Bool {
+      !interfaceAddresses.isEmpty
+    }
+
+    var interfaceLabels: [String] {
+      var labels: [String] = []
+      let names = Set(
+        interfaceAddresses.compactMap { $0.split(separator: "=").first.map(String.init) })
+      if names.contains(where: { $0.hasPrefix("en") }) { labels.append("Wi-Fi/有线") }
+      if names.contains(where: { $0.hasPrefix("pdp_ip") }) { labels.append("蜂窝") }
+      if labels.isEmpty, !names.isEmpty { labels.append("物理网络") }
+      return labels
+    }
+
+    private static func activePhysicalIPv4Addresses() -> [String] {
+      var pointer: UnsafeMutablePointer<ifaddrs>?
+      guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+      defer { freeifaddrs(first) }
+
+      let virtualPrefixes = [
+        "lo", "utun", "ipsec", "ppp", "gif", "stf", "awdl", "llw", "bridge", "anpi", "ap",
+      ]
+      var entries = Set<String>()
+      var current: UnsafeMutablePointer<ifaddrs>? = first
+      while let addr = current?.pointee {
+        defer { current = addr.ifa_next }
+        let flags = Int32(addr.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0,
+          let sa = addr.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET)
+        else { continue }
+        let name = String(cString: addr.ifa_name)
+        if virtualPrefixes.contains(where: { name.hasPrefix($0) }) { continue }
+        guard let ip = numericAddress(sa), !ip.hasPrefix("169.254.") else { continue }
+        let mask = addr.ifa_netmask.flatMap(numericAddress) ?? ""
+        entries.insert("\(name)=\(ip)/\(mask)")
+      }
+      return entries.sorted()
+    }
+
+    private static func numericAddress(_ sockaddrPointer: UnsafeMutablePointer<sockaddr>) -> String?
+    {
+      guard sockaddrPointer.pointee.sa_family == sa_family_t(AF_INET) else { return nil }
+      var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      let result = getnameinfo(
+        sockaddrPointer,
+        socklen_t(sockaddrPointer.pointee.sa_len),
+        &hostBuffer,
+        socklen_t(hostBuffer.count),
+        nil,
+        0,
+        NI_NUMERICHOST
+      )
+      guard result == 0 else { return nil }
+      return String(cString: hostBuffer)
     }
   }
 
@@ -83,9 +135,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   private var preflightAttemptCount = 0
   private var lastHandshakeDescription: String?
   private var recoveryDiagnostics = HushWireRecoveryDiagnostics()
-  private var pathMonitor: NWPathMonitor?
+  private var defaultPathObservation: NSKeyValueObservation?
   private var lastPhysicalPathFingerprint: PhysicalPathFingerprint?
   private var pathRecoveryWorkItem: DispatchWorkItem?
+  private var postTransitionVerifyWorkItem: DispatchWorkItem?
+  private var isApplyingRecoverySettings = false
+  private var awaitingUnderlayRecoveryAuth = false {
+    didSet {
+      awaitingRecoveryFastFlag.withLock { $0 = awaitingUnderlayRecoveryAuth }
+    }
+  }
+  private let awaitingRecoveryFastFlag = OSAllocatedUnfairLock(initialState: false)
+  private var underlayRecoveryProbeSentAt: DispatchTime?
+  private var underlayRecoveryAttemptCount = 0
   private var lastNetworkRecoveryAt: DispatchTime?
   private var activeNetworkSettings: NEPacketTunnelNetworkSettings?
   private var activeConfiguration: Data?
@@ -287,6 +349,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       }
       self.pathRecoveryWorkItem?.cancel()
       self.pathRecoveryWorkItem = nil
+      self.postTransitionVerifyWorkItem?.cancel()
+      self.postTransitionVerifyWorkItem = nil
       self.recoveryDiagnostics.record("系统进入休眠")
       completion.call(())
     }
@@ -296,7 +360,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     workQueue.async { [weak self] in
       guard let self, self.running else { return }
       self.recoveryDiagnostics.record("系统从休眠唤醒")
-      if self.lastPhysicalPathFingerprint?.satisfied == false {
+      self.beginUnderlayRecoveryHold()
+      if PhysicalPathFingerprint().satisfied == false {
         self.pendingWakeRecovery = true
         self.logger.notice(
           "System woke without an active network path; deferring tunnel recovery until underlay returns"
@@ -383,6 +448,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       )
       self.activatePendingProtectedConfigurationIfNeeded(peerName: peerName)
       self.finishEndpointRouteTransitionIfNeeded(peerName: peerName, endpoint: endpoint)
+      self.completeUnderlayRecoveryIfAuthenticated()
     }
   }
 
@@ -400,133 +466,469 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     logger.notice(
       "UDP recovery attempt; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) count=\(self.recoveryDiagnostics.udpRebindAttempts) submitted=\(succeeded)"
     )
+    let generation = runtimeGeneration
+    workQueue.async { [weak self] in
+      guard let self, self.runtimeGeneration == generation, self.running else { return }
+      self.beginUnderlayRecoveryHold()
+      self.underlayRecoveryProbeSentAt = .now()
+      self.schedulePostTransitionVerification(generation: generation)
+    }
     return succeeded
   }
 
   private func startRecoveryDiagnostics() {
-    pathMonitor?.cancel()
+    defaultPathObservation?.invalidate()
+    defaultPathObservation = nil
     pathRecoveryWorkItem?.cancel()
     pathRecoveryWorkItem = nil
+    postTransitionVerifyWorkItem?.cancel()
+    postTransitionVerifyWorkItem = nil
+    isApplyingRecoverySettings = false
+    awaitingUnderlayRecoveryAuth = false
+    underlayRecoveryProbeSentAt = nil
+    underlayRecoveryAttemptCount = 0
     lastPhysicalPathFingerprint = nil
     lastNetworkRecoveryAt = nil
     recoveryDiagnostics = HushWireRecoveryDiagnostics()
     recoveryDiagnostics.record("隧道启动")
     let runID = recoveryDiagnostics.runID
     logger.notice("Packet Tunnel starting; run=\(runID.uuidString, privacy: .public)")
-    // Exclude `.other` (utun/VPN interfaces) so the monitor tracks only the
-    // real physical underlay path and never reacts to our own tunnel routes.
-    let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
-    monitor.pathUpdateHandler = { [weak self] path in
-      guard let self, self.pathMonitor != nil, self.recoveryDiagnostics.runID == runID else {
-        return
-      }
-      let snapshot = HushWireNetworkPathSnapshot(path)
-      if self.recoveryDiagnostics.recordPath(snapshot) {
-        self.logger.notice(
-          "Network path; run=\(runID.uuidString, privacy: .public) state=\(snapshot.description, privacy: .public)"
-        )
-      }
-      let fingerprint = PhysicalPathFingerprint(path)
-      guard let previous = self.lastPhysicalPathFingerprint else {
-        self.lastPhysicalPathFingerprint = fingerprint
-        return
-      }
-      guard fingerprint != previous || (fingerprint.satisfied && self.pendingWakeRecovery) else {
-        return
-      }
-      self.lastPhysicalPathFingerprint = fingerprint
-      if !fingerprint.satisfied {
-        self.pathRecoveryWorkItem?.cancel()
-        self.pathRecoveryWorkItem = nil
-        if self.running {
-          _ = self.transport?.reset()
-        }
-        return
-      }
-      let reason = self.pendingWakeRecovery ? "唤醒后网络恢复" : "底层网络切换"
-      self.pendingWakeRecovery = false
-      if self.running {
-        self.scheduleNetworkTransitionRecovery(reason: reason, immediate: false)
+    defaultPathObservation = observe(\.defaultPath, options: [.initial, .new]) {
+      [weak self] _, _ in
+      guard let self else { return }
+      self.workQueue.async { [weak self] in
+        guard let self, self.defaultPathObservation != nil,
+          self.recoveryDiagnostics.runID == runID
+        else { return }
+        self.evaluateUnderlayPath(runID: runID)
       }
     }
-    pathMonitor = monitor
-    monitor.start(queue: workQueue)
+  }
+
+  private func evaluateUnderlayPath(runID: UUID) {
+    let fingerprint = PhysicalPathFingerprint()
+    let status: HushWireNetworkPathSnapshot.Status
+    if fingerprint.satisfied {
+      status = .available
+    } else if defaultPath?.status == .satisfiable {
+      status = .requiresConnection
+    } else {
+      status = .unavailable
+    }
+    let snapshot = HushWireNetworkPathSnapshot(
+      status: status, interfaces: fingerprint.interfaceLabels)
+    if recoveryDiagnostics.recordPath(snapshot) {
+      logger.notice(
+        "Network path; run=\(runID.uuidString, privacy: .public) state=\(snapshot.description, privacy: .public)"
+      )
+    }
+    guard let previous = lastPhysicalPathFingerprint else {
+      lastPhysicalPathFingerprint = fingerprint
+      return
+    }
+    guard fingerprint != previous || (fingerprint.satisfied && pendingWakeRecovery) else {
+      return
+    }
+    lastPhysicalPathFingerprint = fingerprint
+    if !fingerprint.satisfied {
+      pendingWakeRecovery = true
+      pathRecoveryWorkItem?.cancel()
+      pathRecoveryWorkItem = nil
+      postTransitionVerifyWorkItem?.cancel()
+      postTransitionVerifyWorkItem = nil
+      if running {
+        let wasReasserting = reasserting
+        beginUnderlayRecoveryHold()
+        _ = transport?.reset()
+        if !wasReasserting {
+          recoveryDiagnostics.record("底层网络已断开，正在等待新网络路径就绪")
+        }
+      }
+      return
+    }
+    let reason = pendingWakeRecovery ? "网络路径恢复" : "底层网络切换"
+    pendingWakeRecovery = false
+    if running {
+      beginUnderlayRecoveryHold()
+      scheduleNetworkTransitionRecovery(reason: reason, immediate: false)
+    }
+  }
+
+  /// Holds `reasserting = true` until both tunnel settings are reinstalled and
+  /// fresh inbound authenticated traffic arrives on the recovered underlay.
+  private func beginUnderlayRecoveryHold() {
+    if !awaitingUnderlayRecoveryAuth {
+      awaitingUnderlayRecoveryAuth = true
+      underlayRecoveryProbeSentAt = .now()
+      underlayRecoveryAttemptCount = 0
+    }
+    if running, !reasserting {
+      reasserting = true
+    }
+  }
+
+  private func completeUnderlayRecoveryIfAuthenticated() {
+    guard
+      running,
+      awaitingUnderlayRecoveryAuth,
+      !pendingWakeRecovery,
+      pathRecoveryWorkItem == nil,
+      !isApplyingRecoverySettings,
+      activeNetworkSettings != nil,
+      let probeSentAt = underlayRecoveryProbeSentAt,
+      let runtime = core
+    else { return }
+
+    let sinceProbeMs =
+      (DispatchTime.now().uptimeNanoseconds - probeSentAt.uptimeNanoseconds) / 1_000_000
+    let stats = (try? runtime.peerStatistics()) ?? []
+    let allPeersVerified =
+      !peerNames.isEmpty
+      && peerNames.allSatisfy { name in
+        guard let lastSeen = stats.first(where: { $0.peerName == name })?.lastSeenMillisecondsAgo
+        else { return false }
+        return lastSeen <= sinceProbeMs + 100 && lastSeen < 5_000
+      }
+    guard allPeersVerified else { return }
+
+    awaitingUnderlayRecoveryAuth = false
+    underlayRecoveryProbeSentAt = nil
+    underlayRecoveryAttemptCount = 0
+    postTransitionVerifyWorkItem?.cancel()
+    postTransitionVerifyWorkItem = nil
+    if reasserting {
+      reasserting = false
+    }
+    recoveryDiagnostics.record("新网络路径已通过认证校验，隧道恢复就绪")
+    logger.notice(
+      "Underlay recovery verified by inbound authenticated traffic; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public)"
+    )
   }
 
   private func scheduleNetworkTransitionRecovery(reason: String, immediate: Bool) {
     guard running, core != nil else { return }
     pathRecoveryWorkItem?.cancel()
+    postTransitionVerifyWorkItem?.cancel()
+    postTransitionVerifyWorkItem = nil
+    beginUnderlayRecoveryHold()
     let generation = runtimeGeneration
     let item = DispatchWorkItem { [weak self] in
       guard let self, self.runtimeGeneration == generation, self.running else { return }
       self.pathRecoveryWorkItem = nil
-      self.performNetworkTransitionRecovery(reason: reason)
+      self.performNetworkTransitionRecovery(reason: reason, forceFreshHandshake: false)
     }
     pathRecoveryWorkItem = item
-    // Brief debounce lets DHCP / default gateway / DNS settle on the new Wi-Fi.
-    let delay: DispatchTimeInterval = immediate ? .milliseconds(300) : .milliseconds(600)
+    // Brief debounce lets DHCP / default gateway / DNS publish in SCDynamicStore.
+    let delay: DispatchTimeInterval = immediate ? .milliseconds(300) : .milliseconds(500)
     workQueue.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
-  private func performNetworkTransitionRecovery(reason: String) {
-    guard running, let core else { return }
-    if lastPhysicalPathFingerprint?.satisfied == false {
+  private func performNetworkTransitionRecovery(reason: String, forceFreshHandshake: Bool) {
+    guard running, core != nil else { return }
+    if isApplyingRecoverySettings {
+      scheduleNetworkTransitionRecovery(reason: reason, immediate: false)
+      return
+    }
+    let currentFingerprint = PhysicalPathFingerprint()
+    lastPhysicalPathFingerprint = currentFingerprint
+    if !currentFingerprint.satisfied {
       pendingWakeRecovery = true
+      beginUnderlayRecoveryHold()
       return
     }
     let now = DispatchTime.now()
-    if let last = lastNetworkRecoveryAt,
-      now.uptimeNanoseconds - last.uptimeNanoseconds < 2_000_000_000
-    {
-      return
+    if let last = lastNetworkRecoveryAt {
+      let elapsedNs = now.uptimeNanoseconds - last.uptimeNanoseconds
+      if elapsedNs < 2_000_000_000 {
+        let remainingMs = Int((2_000_000_000 - elapsedNs) / 1_000_000) + 100
+        pathRecoveryWorkItem?.cancel()
+        let generation = runtimeGeneration
+        let deferred = DispatchWorkItem { [weak self] in
+          guard let self, self.runtimeGeneration == generation, self.running else { return }
+          self.pathRecoveryWorkItem = nil
+          self.performNetworkTransitionRecovery(
+            reason: reason, forceFreshHandshake: forceFreshHandshake)
+        }
+        pathRecoveryWorkItem = deferred
+        workQueue.asyncAfter(deadline: .now() + .milliseconds(remainingMs), execute: deferred)
+        return
+      }
     }
     lastNetworkRecoveryAt = now
     lastEndpointRefreshAttempt.removeAll()
+    beginUnderlayRecoveryHold()
+    underlayRecoveryAttemptCount += 1
 
     let generation = runtimeGeneration
-    recoveryDiagnostics.record("检测到\(reason)，正在重新绑定路由并重建传输连接")
+    recoveryDiagnostics.record("检测到\(reason)，正在重新绑定物理接口并校验加密链路")
     logger.notice(
-      "Recovering tunnel after underlay change; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) reason=\(reason, privacy: .public)"
+      "Recovering tunnel after underlay change; run=\(self.recoveryDiagnostics.runID.uuidString, privacy: .public) reason=\(reason, privacy: .public) attempt=\(self.underlayRecoveryAttemptCount) freshHandshake=\(forceFreshHandshake)"
     )
 
-    let completeResetAndProbe: () -> Void = { [weak self] in
-      guard let self, self.runtimeGeneration == generation, self.running, let runtime = self.core
-      else { return }
-      self.reasserting = false
-      _ = self.transport?.reset()
-      for peerName in self.peerNames {
-        do {
-          try runtime.sendKeepaliveProbe(peerName: peerName)
-        } catch {
-          let detail = HushWireRedactor.redact(error.localizedDescription)
-          self.logger.error(
-            "Failed to send post-transition probe for \(peerName, privacy: .public): \(detail, privacy: .public)"
-          )
-        }
-      }
-    }
-
-    guard let settings = activeNetworkSettings else {
-      completeResetAndProbe()
+    let refreshedSettings = buildCurrentNetworkSettings() ?? activeNetworkSettings
+    guard let settings = refreshedSettings else {
+      isApplyingRecoverySettings = false
+      resetTransportAndSendRecoveryTraffic(
+        generation: generation, forceFreshHandshake: forceFreshHandshake)
+      schedulePostTransitionVerification(generation: generation)
       return
     }
 
-    // Reapply tunnel settings so macOS rebinds the peer endpoint /32 exclusion
-    // route and DNS to the new physical interface / gateway.
+    // With `/1` longest-prefix-match routes installed on `utun`, macOS
+    // `nesessionmanager` evaluates the generic default path as virtual and sets
+    // `primaryPhysicalInterface = nil`. After a Wi-Fi transition revokes the old
+    // `en0` scope, `NESMVPNSession` remains in `applyFallbackTunnelDataPolicies`
+    // (`Path was denied by NECP policy`) unless `/1` default routes are briefly
+    // lifted so `configd` / `nesessionmanager` promote the new physical
+    // interface (`interface en0 is now available`) and install `scopedInterface`.
+    //
+    // Drop any stale `.waiting` socket first so it cannot wake mid-rebind and
+    // race with our clean recovery socket, and prefer `buildPhysicalScopingSettings`
+    // so `utun`'s IPv4 address and encrypted DNS stay pinned without exposing
+    // queries to local ISP resolvers.
+    _ = transport?.reset()
+    isApplyingRecoverySettings = true
     reasserting = true
-    setTunnelNetworkSettings(settings) { [weak self] error in
+    let scopingSettings = buildPhysicalScopingSettings()
+    setTunnelNetworkSettings(scopingSettings) { [weak self] clearError in
       guard let self else { return }
       self.workQueue.async {
         guard self.runtimeGeneration == generation, self.running else { return }
-        if let error {
-          let detail = HushWireRedactor.redact(error.localizedDescription)
+        if let clearError {
+          let detail = HushWireRedactor.redact(clearError.localizedDescription)
           self.logger.error(
-            "Reapplying tunnel network settings after \(reason, privacy: .public) failed: \(detail, privacy: .public)"
+            "Applying physical scoping tunnel settings failed: \(detail, privacy: .public)"
           )
+        } else {
+          self.activeNetworkSettings = nil
         }
-        completeResetAndProbe()
+        self.waitForPhysicalScopeAndReinstall(
+          settings: settings,
+          reason: reason,
+          forceFreshHandshake: forceFreshHandshake,
+          generation: generation,
+          elapsedMilliseconds: 0,
+          usedNilFallback: scopingSettings == nil
+        )
       }
     }
+  }
+
+  private func waitForPhysicalScopeAndReinstall(
+    settings: NEPacketTunnelNetworkSettings,
+    reason: String,
+    forceFreshHandshake: Bool,
+    generation: UUID,
+    elapsedMilliseconds: Int,
+    usedNilFallback: Bool
+  ) {
+    guard runtimeGeneration == generation, running else { return }
+    if !PhysicalPathFingerprint().satisfied {
+      isApplyingRecoverySettings = false
+      pendingWakeRecovery = true
+      beginUnderlayRecoveryHold()
+      // Reinstall fail-closed settings while waiting for a physical interface.
+      setTunnelNetworkSettings(settings) { [weak self] error in
+        guard let self else { return }
+        self.workQueue.async {
+          guard self.runtimeGeneration == generation, self.running else { return }
+          if error == nil { self.activeNetworkSettings = settings }
+        }
+      }
+      return
+    }
+
+    // If non-nil scoping settings did not yield `defaultPath.status == .satisfied`
+    // within 300ms, fall back once to `nil` for 200ms to guarantee NECP rebind.
+    if !usedNilFallback, elapsedMilliseconds >= 300, defaultPath?.status != .satisfied {
+      setTunnelNetworkSettings(nil) { [weak self] _ in
+        guard let self else { return }
+        self.workQueue.async {
+          guard self.runtimeGeneration == generation, self.running else { return }
+          self.activeNetworkSettings = nil
+          self.waitForPhysicalScopeAndReinstall(
+            settings: settings,
+            reason: reason,
+            forceFreshHandshake: forceFreshHandshake,
+            generation: generation,
+            elapsedMilliseconds: elapsedMilliseconds,
+            usedNilFallback: true
+          )
+        }
+      }
+      return
+    }
+
+    let minWaitMs = usedNilFallback ? 200 : 150
+    let maxWaitMs = usedNilFallback ? 550 : 300
+    let scopeReady = elapsedMilliseconds >= minWaitMs && defaultPath?.status == .satisfied
+    if !scopeReady, elapsedMilliseconds < maxWaitMs {
+      let stepMs = elapsedMilliseconds == 0 ? 150 : 50
+      workQueue.asyncAfter(deadline: .now() + .milliseconds(stepMs)) { [weak self] in
+        self?.waitForPhysicalScopeAndReinstall(
+          settings: settings,
+          reason: reason,
+          forceFreshHandshake: forceFreshHandshake,
+          generation: generation,
+          elapsedMilliseconds: elapsedMilliseconds + stepMs,
+          usedNilFallback: usedNilFallback
+        )
+      }
+      return
+    }
+
+    // Open a single clean scoped `NWConnection` and transmit the recovery probe
+    // or Noise handshake while `NESMVPNSession` has `primaryPhysicalInterface` active.
+    resetTransportAndSendRecoveryTraffic(
+      generation: generation, forceFreshHandshake: forceFreshHandshake)
+
+    workQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+      guard let self, self.runtimeGeneration == generation, self.running else { return }
+      self.setTunnelNetworkSettings(settings) { [weak self] error in
+        guard let self else { return }
+        self.workQueue.async {
+          guard self.runtimeGeneration == generation, self.running else { return }
+          self.isApplyingRecoverySettings = false
+          if let error {
+            let detail = HushWireRedactor.redact(error.localizedDescription)
+            self.logger.error(
+              "Reapplying tunnel network settings after \(reason, privacy: .public) failed: \(detail, privacy: .public)"
+            )
+          } else {
+            self.activeNetworkSettings = settings
+          }
+          self.completeUnderlayRecoveryIfAuthenticated()
+          if self.awaitingUnderlayRecoveryAuth {
+            self.schedulePostTransitionVerification(generation: generation)
+          }
+        }
+      }
+    }
+  }
+
+  private func resetTransportAndSendRecoveryTraffic(
+    generation: UUID,
+    forceFreshHandshake: Bool
+  ) {
+    guard runtimeGeneration == generation, running, let runtime = core else { return }
+    underlayRecoveryProbeSentAt = .now()
+    _ = transport?.reset()
+    for peerName in peerNames {
+      do {
+        if forceFreshHandshake {
+          _ = try runtime.invalidatePeer(peerName: peerName)
+          try runtime.initiateHandshake(peerName: peerName)
+        } else {
+          try runtime.sendKeepaliveProbe(peerName: peerName)
+        }
+      } catch {
+        let detail = HushWireRedactor.redact(error.localizedDescription)
+        logger.error(
+          "Failed to send post-transition recovery traffic for \(peerName, privacy: .public): \(detail, privacy: .public)"
+        )
+      }
+    }
+  }
+
+  private func buildCurrentNetworkSettings() -> NEPacketTunnelNetworkSettings? {
+    guard
+      pendingEndpointRouteCleanup == nil,
+      let interface = interfaceMetadata,
+      let plan = try? HushWireConfigurationPolicy.plan(
+        interface: interface,
+        routes: routeMetadata,
+        networkPolicy: networkPolicy
+      )
+    else {
+      return nil
+    }
+    return makeNetworkSettings(interface: interface, routes: routeMetadata, plan: plan)
+  }
+
+  /// Minimal settings applied briefly (~150-300ms) during physical interface
+  /// transitions so `nesessionmanager` sees the physical default route
+  /// (`0.0.0.0/0 -> en0`) and updates `scopedInterface`, while preserving the
+  /// tunnel's IPv4 address (keeping existing browser sockets alive) and keeping
+  /// `DNSSettings` pinned to the tunnel (preventing ISP DNS cache poisoning).
+  private func buildPhysicalScopingSettings() -> NEPacketTunnelNetworkSettings? {
+    guard
+      pendingEndpointRouteCleanup == nil,
+      let interface = interfaceMetadata,
+      !routeMetadata.isEmpty,
+      let plan = try? HushWireConfigurationPolicy.plan(
+        interface: interface,
+        routes: routeMetadata,
+        networkPolicy: networkPolicy
+      )
+    else {
+      return nil
+    }
+    let tunnelEndpoint =
+      routeMetadata.first { $0.routeKind == .included }?.endpoint.host
+      ?? routeMetadata[0].endpoint.host
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelEndpoint)
+    let ipv4 = NEIPv4Settings(addresses: [interface.address], subnetMasks: ["255.255.255.255"])
+    let excludedSet = Set(plan.excludedRoutes.map(\.network))
+    ipv4.includedRoutes = plan.dnsServers.compactMap { server -> NEIPv4Route? in
+      guard IPv4Address(server) != nil, !excludedSet.contains(server) else { return nil }
+      return NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255")
+    }
+    ipv4.excludedRoutes = plan.excludedRoutes.map {
+      NEIPv4Route(destinationAddress: $0.network, subnetMask: $0.subnetMask)
+    }
+    settings.ipv4Settings = ipv4
+    if !plan.dnsServers.isEmpty {
+      let dns = NEDNSSettings(servers: plan.dnsServers)
+      dns.matchDomains = [""]
+      dns.matchDomainsNoSearch = true
+      settings.dnsSettings = dns
+    }
+    settings.mtu = NSNumber(value: interface.mtu)
+    return settings
+  }
+
+  /// Periodically verify after a network transition that authenticated inbound
+  /// traffic resumed on the new route. If the transport was still denied by
+  /// NECP (`!hasReadyConnection`), rerun the full physical-scope rebind; if the
+  /// socket is ready but the probe or remote Noise session was lost, rotate to
+  /// a fresh UDP socket and initiate a fresh Noise handshake until verified.
+  private func schedulePostTransitionVerification(generation: UUID) {
+    postTransitionVerifyWorkItem?.cancel()
+    let verifyItem = DispatchWorkItem { [weak self] in
+      guard
+        let self,
+        self.runtimeGeneration == generation,
+        self.running,
+        !self.pendingWakeRecovery,
+        self.pathRecoveryWorkItem == nil,
+        !self.isApplyingRecoverySettings
+      else { return }
+      self.postTransitionVerifyWorkItem = nil
+      self.completeUnderlayRecoveryIfAuthenticated()
+      guard self.awaitingUnderlayRecoveryAuth else { return }
+      guard PhysicalPathFingerprint().satisfied else {
+        self.pendingWakeRecovery = true
+        self.beginUnderlayRecoveryHold()
+        return
+      }
+
+      if self.transport?.hasReadyConnection == true {
+        self.logger.notice(
+          "No inbound authenticated traffic 2.5s after recovery attempt; rotating socket and initiating fresh handshake"
+        )
+        self.resetTransportAndSendRecoveryTraffic(
+          generation: generation, forceFreshHandshake: true)
+        self.schedulePostTransitionVerification(generation: generation)
+      } else {
+        self.logger.notice(
+          "Transport still waiting for NECP physical interface scope; rerunning full interface rebind and fresh handshake"
+        )
+        self.performNetworkTransitionRecovery(
+          reason: "重试物理接口绑定", forceFreshHandshake: true)
+      }
+    }
+    postTransitionVerifyWorkItem = verifyItem
+    workQueue.asyncAfter(deadline: .now() + .milliseconds(2_500), execute: verifyItem)
   }
 
   private func validatedProviderConfiguration() throws -> [String: Any] {
@@ -636,6 +1038,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
             guard self.running else { return }
             self.scheduleNetworkTransitionRecovery(reason: reason, immediate: false)
           }
+        },
+        readyAfterWaitingHandler: { [weak self] in
+          guard let self else { return }
+          self.workQueue.async {
+            guard self.running, self.awaitingUnderlayRecoveryAuth, let runtime = self.core else {
+              return
+            }
+            self.underlayRecoveryProbeSentAt = .now()
+            for peerName in self.peerNames {
+              try? runtime.sendKeepaliveProbe(peerName: peerName)
+            }
+          }
         }
       )
       runtime.delegate = self
@@ -734,6 +1148,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
           break
         }
         self.activatedAt = .now()
+        self.awaitingUnderlayRecoveryAuth = false
+        self.underlayRecoveryProbeSentAt = nil
+        self.underlayRecoveryAttemptCount = 0
         self.reasserting = false
         self.beginPacketRead()
         self.startMaintenanceTimer()
@@ -872,6 +1289,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
       guard let self else { return }
       self.workQueue.async {
         guard self.running else { return }
+        // Drop outbound application packets while underlay recovery is not yet
+        // verified so they cannot create premature `.waiting` flows or dump
+        // multi-megabyte high-cwnd bursts onto a newly joined lower-rate link.
+        if self.awaitingUnderlayRecoveryAuth || self.pendingWakeRecovery
+          || self.isApplyingRecoverySettings
+        {
+          self.beginPacketRead()
+          return
+        }
         let hadIPv6Drops = self.packetFamilyFilter.ipv6DroppedPackets > 0
         for (packet, protocolNumber) in zip(packets, protocols) {
           guard self.packetFamilyFilter.shouldSubmitToCore(
@@ -897,6 +1323,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
   private func receiveTransport(_ frame: Data, source: HushWireEndpoint) {
     do {
       try core?.submitInboundTransport(frame, source: source)
+      if awaitingRecoveryFastFlag.withLock({ $0 }) {
+        workQueue.async { [weak self] in
+          guard let self, self.running, self.awaitingUnderlayRecoveryAuth else { return }
+          self.completeUnderlayRecoveryIfAuthenticated()
+        }
+      }
     } catch {
       let detail = HushWireRedactor.redact(error.localizedDescription)
       logger.error("Core rejected inbound transport frame: \(detail, privacy: .public)")
@@ -927,6 +1359,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         let core = self.core
       else { return }
       do {
+        if self.running {
+          self.evaluateUnderlayPath(runID: self.recoveryDiagnostics.runID)
+        }
         if self.pendingProtectedActivation != nil {
           self.retryPreflightHandshakeIfNeeded(runtime: core)
         }
@@ -1000,9 +1435,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
         return true
       }
     }
-    if reasserting != recovering {
-      reasserting = recovering
-      recoveryDiagnostics.record(recovering ? "进入有时限的自动恢复" : "认证流量恢复，退出恢复状态")
+    if awaitingUnderlayRecoveryAuth {
+      completeUnderlayRecoveryIfAuthenticated()
+    }
+    let shouldReassert =
+      recovering
+      || awaitingUnderlayRecoveryAuth
+      || pendingWakeRecovery
+      || pathRecoveryWorkItem != nil
+      || isApplyingRecoverySettings
+    if reasserting != shouldReassert {
+      reasserting = shouldReassert
+      if recovering {
+        recoveryDiagnostics.record("进入有时限的自动恢复")
+      } else if !shouldReassert {
+        recoveryDiagnostics.record("认证流量恢复，退出恢复状态")
+      }
     }
     return false
   }
@@ -1263,10 +1711,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, HushWireCoreRuntimeDel
     preparingConfiguration = nil
     let preparingCompletion = preparingCompletion
     self.preparingCompletion = nil
-    pathMonitor?.cancel()
-    pathMonitor = nil
+    defaultPathObservation?.invalidate()
+    defaultPathObservation = nil
     pathRecoveryWorkItem?.cancel()
     pathRecoveryWorkItem = nil
+    postTransitionVerifyWorkItem?.cancel()
+    postTransitionVerifyWorkItem = nil
+    isApplyingRecoverySettings = false
+    awaitingUnderlayRecoveryAuth = false
+    underlayRecoveryProbeSentAt = nil
+    underlayRecoveryAttemptCount = 0
     lastPhysicalPathFingerprint = nil
     lastNetworkRecoveryAt = nil
     activeNetworkSettings = nil

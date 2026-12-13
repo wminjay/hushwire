@@ -441,7 +441,14 @@ fn macos_family_flag(spec: &str) -> &'static str {
 #[cfg(target_os = "macos")]
 fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
+        .args([
+            "add",
+            macos_family_flag(prefix),
+            "-net",
+            prefix,
+            "-interface",
+            dev,
+        ])
         .status()
         .context("running route add")?;
     if !status.success() {
@@ -453,7 +460,14 @@ fn add_route_to_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn del_tun_route(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["delete", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
+        .args([
+            "delete",
+            macos_family_flag(prefix),
+            "-net",
+            prefix,
+            "-interface",
+            dev,
+        ])
         .status()
         .context("running route delete")?;
     if !status.success() {
@@ -477,7 +491,14 @@ fn add_host_route_via(host: &str, gateway: &str, _dev: &str) -> anyhow::Result<(
 #[cfg(target_os = "macos")]
 fn add_host_route_dev(host: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", macos_family_flag(host), "-host", host, "-interface", dev])
+        .args([
+            "add",
+            macos_family_flag(host),
+            "-host",
+            host,
+            "-interface",
+            dev,
+        ])
         .status()
         .context("running route add host via interface")?;
     if !status.success() {
@@ -501,7 +522,14 @@ fn add_prefix_route_via(prefix: &str, gateway: &str, _dev: &str) -> anyhow::Resu
 #[cfg(target_os = "macos")]
 fn add_prefix_route_dev(prefix: &str, dev: &str) -> anyhow::Result<()> {
     let status = Command::new("route")
-        .args(["add", macos_family_flag(prefix), "-net", prefix, "-interface", dev])
+        .args([
+            "add",
+            macos_family_flag(prefix),
+            "-net",
+            prefix,
+            "-interface",
+            dev,
+        ])
         .status()
         .context("running route add excluded prefix via interface")?;
     if !status.success() {

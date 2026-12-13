@@ -840,7 +840,8 @@ pub unsafe extern "C" fn hw_runtime_get_interface_config(
         let output = output
             .as_mut()
             .ok_or_else(|| FfiFailure::new(HwStatus::InvalidArgument, "output must not be null"))?;
-        let (has_ipv6, ipv6_prefix_length, ipv6_address) = match runtime.config.interface.address_v6 {
+        let (has_ipv6, ipv6_prefix_length, ipv6_address) = match runtime.config.interface.address_v6
+        {
             Some(v6) => (1, v6.prefix_len(), v6.addr().octets()),
             None => (0, 0, [0; 16]),
         };

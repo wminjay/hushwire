@@ -1,16 +1,16 @@
 # macOS full-tunnel IPv6 blocking (app build 23 / extension build 20)
 
-Full-tunnel mode captures `::/0` using `NEIPv6Settings`, with a local sink address
-`fd77:6875:7368::2/128` and no IPv6 excluded routes. This address is not allocated
-on the server. `HushWirePacketFamilyFilter` drops/counts every IPv6 packet instead
-of submitting it to the IPv4 core. IPv4 forwarding, DNS selection, endpoint
-exceptions, and `excluded_ips` retain their previous meanings.
+Full-tunnel mode without dual-stack `address_v6` captures global IPv6 using
+`NEIPv6Settings` with `/1` routes (`::/1` and `8000::/1`), a local sink address
+`fd77:6875:7368::2/128`, and no IPv6 excluded routes. When `address_v6` and IPv6
+`allowed_ips` (`::/0`) are configured, HushWire enables full dual-stack `.tunneled`
+forwarding using the same `/1` longest-prefix-match routes.
 
-`includeAllNetworks = false`, `enforceRoutes = true`, and
-`excludeLocalNetworks = false` prevent implicit local-network route exemptions
-without overriding the configured IPv4 direct exceptions. Both the app and the
-provider reject unsafe saved full-tunnel protocol flags with a re-save message.
-This follows [Apple's route enforcement model](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic).
+`includeAllNetworks = false`, `enforceRoutes = false`, and
+`excludeLocalNetworks = false` let `/1` tunnel routes strictly win over physical
+`/0` default routes (including SLAAC `::/0`) while allowing `excluded_ips`, `/32`
+peer endpoints, and interface-bound system DHCP/NDP/Router Solicitation sockets
+(`IP_BOUND_IF`) to operate without deadlocking during Wi-Fi switches.
 
 The same settings builder is used for first activation, endpoint transitions,
 route cleanup, and reconnect. MTU < 1280 is rejected before activation. Split and

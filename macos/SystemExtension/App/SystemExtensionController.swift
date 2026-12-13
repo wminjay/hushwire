@@ -114,6 +114,8 @@ final class SystemExtensionController: NSObject, ObservableObject {
   private var hasLoadedVPNState = false
   private var automaticExtensionUpdateAttempted = false
   private var pendingConnectionAfterExtensionActivation = false
+  private var pendingLaunchConnect = CommandLine.arguments.contains("--connect")
+  private var pendingLaunchDisconnect = CommandLine.arguments.contains("--disconnect")
   private var pendingSwitchTargetProfileID: UUID?
   private var extensionCheckTicks = 0
   private var pendingConsentFingerprint: String?
@@ -167,6 +169,7 @@ final class SystemExtensionController: NSObject, ObservableObject {
       }
       self.automaticallyUpdateExtensionIfNeeded()
       self.refreshPendingExtensionStatusIfNeeded()
+      self.performPendingLaunchActionIfReady()
     }
     providerPollTimer = timer
     timer.resume()
@@ -775,12 +778,16 @@ final class SystemExtensionController: NSObject, ObservableObject {
           saveVPNConfiguration(thenConnect: true)
           return
         }
-        if let manager,
-          let savedPolicy = try? Self.networkPolicy(from: manager),
-          savedPolicy != policy
-        {
-          saveVPNConfiguration(thenConnect: true)
-          return
+        if let manager {
+          let policyMismatch = (try? Self.networkPolicy(from: manager)) != policy
+          let protocolMismatch =
+            (manager.protocolConfiguration as? NETunnelProviderProtocol).map {
+              (try? HushWireRoutingProtection.validate($0, routePolicy: policy.routePolicy)) == nil
+            } ?? true
+          if policyMismatch || protocolMismatch {
+            saveVPNConfiguration(thenConnect: true)
+            return
+          }
         }
       }
       let fingerprint = HushWireConnectionConsent.fingerprint(
@@ -951,6 +958,21 @@ final class SystemExtensionController: NSObject, ObservableObject {
     refreshSystemExtensionStatus()
   }
 
+  private func performPendingLaunchActionIfReady() {
+    guard hasLoadedVPNState else { return }
+    if pendingLaunchDisconnect {
+      pendingLaunchDisconnect = false
+      if vpnStatus != .disconnected && vpnStatus != .invalid {
+        stopTunnel()
+      }
+      return
+    }
+    if pendingLaunchConnect, !isValidatingConfiguration, canConnect, selectedProfileID != nil {
+      pendingLaunchConnect = false
+      requestConnection()
+    }
+  }
+
   func requestSystemExtensionActivation() {
     guard isInstalledInApplicationsFolder else {
       activity = "请先将 HushWire.app 移入“应用程序 (/Applications)”文件夹后再打开。"
@@ -1072,7 +1094,7 @@ final class SystemExtensionController: NSObject, ObservableObject {
   private func refreshProviderStatus() {
     guard
       let manager,
-      manager.connection.status == .connected,
+      manager.connection.status == .connected || manager.connection.status == .reasserting,
       let session = manager.connection as? NETunnelProviderSession
     else {
       if manager?.connection.status == .disconnected {

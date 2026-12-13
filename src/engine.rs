@@ -1261,7 +1261,9 @@ mod engine_tests {
             .unwrap();
         assert_eq!(received.actions.len(), 1);
         match &received.actions[0] {
-            EngineAction::WriteIpPacket { packet, .. } => assert_eq!(packet.as_slice(), ipv6_packet),
+            EngineAction::WriteIpPacket { packet, .. } => {
+                assert_eq!(packet.as_slice(), ipv6_packet)
+            }
             other => panic!("expected WriteIpPacket, got {other:?}"),
         }
     }

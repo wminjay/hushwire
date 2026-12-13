@@ -9,13 +9,26 @@ final class HushWireNetworkTransport: @unchecked Sendable {
   typealias FrameHandler = @Sendable (Data, HushWireEndpoint) -> Void
   typealias EventHandler = @Sendable (String) -> Void
   typealias PathChangeHandler = @Sendable (String) -> Void
+  typealias ReadyAfterWaitingHandler = @Sendable () -> Void
+
+  /// Bounded per-flow UDP in-flight queue to prevent multi-second user-space
+  /// bufferbloat in `NWConnection` when switching to a lower-bandwidth link
+  /// (e.g. mobile hotspot), while keeping headroom for sparse control/DNS/ACK
+  /// packets so interactive flows never starve behind bulk uploads.
+  private static let maxPendingBulkUDPSends = 64
+  private static let maxPendingPriorityUDPSends = 192
+  private static let priorityUDPFrameMaxBytes = 256
 
   /// Every mutable member is accessed only from `queue`.
   private final class ConnectionState: @unchecked Sendable {
     let connection: NWConnection
     let endpoint: HushWireEndpoint
     var tcpReadBuffer = Data()
+    var pendingSends = 0
+    var isReady = false
     var wasViable = false
+    var wasWaiting = false
+    var loggedWaiting = false
 
     init(connection: NWConnection, endpoint: HushWireEndpoint) {
       self.connection = connection
@@ -28,6 +41,7 @@ final class HushWireNetworkTransport: @unchecked Sendable {
   private let frameHandler: FrameHandler
   private let eventHandler: EventHandler
   private let pathChangeHandler: PathChangeHandler?
+  private let readyAfterWaitingHandler: ReadyAfterWaitingHandler?
   private var connections: [HushWireEndpoint: ConnectionState] = [:]
   private var running = true
 
@@ -35,12 +49,21 @@ final class HushWireNetworkTransport: @unchecked Sendable {
     mode: HushWireTransportKind,
     frameHandler: @escaping FrameHandler,
     eventHandler: @escaping EventHandler,
-    pathChangeHandler: PathChangeHandler? = nil
+    pathChangeHandler: PathChangeHandler? = nil,
+    readyAfterWaitingHandler: ReadyAfterWaitingHandler? = nil
   ) {
     self.mode = mode
     self.frameHandler = frameHandler
     self.eventHandler = eventHandler
     self.pathChangeHandler = pathChangeHandler
+    self.readyAfterWaitingHandler = readyAfterWaitingHandler
+  }
+
+  var hasReadyConnection: Bool {
+    queue.sync {
+      guard running else { return false }
+      return connections.values.contains(where: \.isReady)
+    }
   }
 
   func send(
@@ -65,17 +88,41 @@ final class HushWireNetworkTransport: @unchecked Sendable {
       }
 
       let state = connection(for: endpoint)
+      if mode == .udp {
+        let isPriorityFrame = frame.count <= Self.priorityUDPFrameMaxBytes
+        // Do not pile up bulk data frames on a `.waiting` UDP flow; only allow
+        // small handshake/keepalive probes while the path is coming up.
+        if !state.isReady, !isPriorityFrame {
+          completion(false)
+          return
+        }
+        let queueLimit =
+          isPriorityFrame ? Self.maxPendingPriorityUDPSends : Self.maxPendingBulkUDPSends
+        if state.pendingSends >= queueLimit {
+          completion(false)
+          return
+        }
+        state.pendingSends += 1
+      }
+
       let content = mode == .tcp ? Self.tcpFrame(frame) : frame
       state.connection.send(
         content: content,
         contentContext: .defaultMessage,
         isComplete: true,
         completion: .contentProcessed { [weak self, weak state] error in
-          guard let self, let state else {
+          guard let self else {
             completion(false)
             return
           }
           self.queue.async {
+            if let state, self.mode == .udp, state.pendingSends > 0 {
+              state.pendingSends -= 1
+            }
+            guard let state else {
+              completion(false)
+              return
+            }
             if let error {
               self.eventHandler("向 \(endpoint.displayString) 发送失败：\(error.localizedDescription)")
               self.remove(state)
@@ -164,6 +211,7 @@ final class HushWireNetworkTransport: @unchecked Sendable {
         guard self.running, self.connections[state.endpoint] === state else { return }
         if isViable {
           state.wasViable = true
+          state.loggedWaiting = false
         } else if state.wasViable {
           self.eventHandler("到 \(state.endpoint.displayString) 的底层连接已失效，正在释放旧流。")
           self.remove(state)
@@ -175,20 +223,38 @@ final class HushWireNetworkTransport: @unchecked Sendable {
     connection.stateUpdateHandler = { [weak self, weak state] newState in
       guard let self, let state else { return }
       self.queue.async {
+        guard self.running, self.connections[state.endpoint] === state else { return }
         switch newState {
+        case .ready:
+          let recoveredFromWaiting = state.wasWaiting
+          state.isReady = true
+          state.wasWaiting = false
+          state.loggedWaiting = false
+          if recoveredFromWaiting {
+            self.eventHandler("到 \(state.endpoint.displayString) 的底层连接已就绪。")
+            self.readyAfterWaitingHandler?()
+          }
         case .failed(let error):
+          state.isReady = false
           self.eventHandler(
             "到 \(state.endpoint.displayString) 的连接失败：\(error.localizedDescription)"
           )
           self.remove(state)
         case .waiting(let error):
-          self.eventHandler(
-            "到 \(state.endpoint.displayString) 的连接正在等待网络：\(error.localizedDescription)"
-          )
+          state.isReady = false
+          state.wasWaiting = true
+          if !state.loggedWaiting {
+            state.loggedWaiting = true
+            self.eventHandler(
+              "到 \(state.endpoint.displayString) 的连接正在等待网络：\(error.localizedDescription)"
+            )
+          }
           if state.wasViable {
             self.remove(state)
+            self.pathChangeHandler?("底层传输进入等待状态")
           }
         case .cancelled:
+          state.isReady = false
           self.remove(state)
         default:
           break
@@ -203,21 +269,21 @@ final class HushWireNetworkTransport: @unchecked Sendable {
   private func receiveNext(on state: ConnectionState) {
     guard running, connections[state.endpoint] === state else { return }
     if mode == .udp {
+      // `connection.start(queue: queue)` delivers callbacks directly on `queue`.
       state.connection.receiveMessage { [weak self, weak state] content, _, _, error in
-        guard let self, let state else { return }
-        self.queue.async {
-          guard self.running, self.connections[state.endpoint] === state else { return }
-          if let content, !content.isEmpty {
-            self.frameHandler(content, state.endpoint)
-          }
-          if let error {
-            self.eventHandler(
-              "从 \(state.endpoint.displayString) 接收失败：\(error.localizedDescription)"
-            )
-            self.remove(state)
-          } else {
-            self.receiveNext(on: state)
-          }
+        guard let self, let state, self.running, self.connections[state.endpoint] === state else {
+          return
+        }
+        if let content, !content.isEmpty {
+          self.frameHandler(content, state.endpoint)
+        }
+        if let error {
+          self.eventHandler(
+            "从 \(state.endpoint.displayString) 接收失败：\(error.localizedDescription)"
+          )
+          self.remove(state)
+        } else {
+          self.receiveNext(on: state)
         }
       }
       return
@@ -227,24 +293,23 @@ final class HushWireNetworkTransport: @unchecked Sendable {
       minimumIncompleteLength: 1,
       maximumLength: 65_537
     ) { [weak self, weak state] content, _, isComplete, error in
-      guard let self, let state else { return }
-      self.queue.async {
-        guard self.running, self.connections[state.endpoint] === state else { return }
-        if let content, !content.isEmpty {
-          state.tcpReadBuffer.append(content)
-          self.deliverTCPFrames(from: state)
-        }
-        if let error {
-          self.eventHandler(
-            "从 \(state.endpoint.displayString) 接收失败：\(error.localizedDescription)"
-          )
-          self.remove(state)
-        } else if isComplete {
-          self.eventHandler("Peer \(state.endpoint.displayString) 已关闭 TCP 连接。")
-          self.remove(state)
-        } else {
-          self.receiveNext(on: state)
-        }
+      guard let self, let state, self.running, self.connections[state.endpoint] === state else {
+        return
+      }
+      if let content, !content.isEmpty {
+        state.tcpReadBuffer.append(content)
+        self.deliverTCPFrames(from: state)
+      }
+      if let error {
+        self.eventHandler(
+          "从 \(state.endpoint.displayString) 接收失败：\(error.localizedDescription)"
+        )
+        self.remove(state)
+      } else if isComplete {
+        self.eventHandler("Peer \(state.endpoint.displayString) 已关闭 TCP 连接。")
+        self.remove(state)
+      } else {
+        self.receiveNext(on: state)
       }
     }
   }

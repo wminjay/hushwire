@@ -166,8 +166,8 @@ fn peer_from_config(config: &PeerConfig, transport: TransportConfig) -> Result<P
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
     use crate::config::InterfaceConfig;
+    use std::net::Ipv4Addr;
 
     use super::*;
 
@@ -243,7 +243,9 @@ mod tests {
         let routes = router.routes();
         assert_eq!(routes.len(), 2);
 
-        let in_tunnel = router.lookup(Ipv4Addr::new(10, 77, 0, 5).into()).expect("first");
+        let in_tunnel = router
+            .lookup(Ipv4Addr::new(10, 77, 0, 5).into())
+            .expect("first");
         assert_eq!(in_tunnel.peer.name, "hub");
         assert_eq!(in_tunnel.prefix, "10.77.0.0/24".parse().unwrap());
 

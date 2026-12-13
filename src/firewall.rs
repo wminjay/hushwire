@@ -52,8 +52,53 @@ impl FirewallManager {
         )?;
 
         // Allow IPv4 forwarding into and out of the tunnel.
-        self.add_rule("iptables", None, "FORWARD", &["-i", &tun_name, "-j", "ACCEPT"])?;
-        self.add_rule("iptables", None, "FORWARD", &["-o", &tun_name, "-j", "ACCEPT"])?;
+        self.add_rule(
+            "iptables",
+            None,
+            "FORWARD",
+            &["-i", &tun_name, "-j", "ACCEPT"],
+        )?;
+        self.add_rule(
+            "iptables",
+            None,
+            "FORWARD",
+            &["-o", &tun_name, "-j", "ACCEPT"],
+        )?;
+        // Clamp TCP MSS to PMTU across the 1280-MTU tunnel to prevent PMTU blackholes.
+        self.try_add_rule(
+            "iptables",
+            Some("mangle"),
+            "FORWARD",
+            &[
+                "-i",
+                &tun_name,
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ],
+        );
+        self.try_add_rule(
+            "iptables",
+            Some("mangle"),
+            "FORWARD",
+            &[
+                "-o",
+                &tun_name,
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ],
+        );
 
         if let Some(subnet_v6) = subnet_v6 {
             self.enable_ip6_forward()?;
@@ -63,8 +108,52 @@ impl FirewallManager {
                 "POSTROUTING",
                 &["-s", &subnet_v6, "!", "-o", &tun_name, "-j", "MASQUERADE"],
             )?;
-            self.add_rule("ip6tables", None, "FORWARD", &["-i", &tun_name, "-j", "ACCEPT"])?;
-            self.add_rule("ip6tables", None, "FORWARD", &["-o", &tun_name, "-j", "ACCEPT"])?;
+            self.add_rule(
+                "ip6tables",
+                None,
+                "FORWARD",
+                &["-i", &tun_name, "-j", "ACCEPT"],
+            )?;
+            self.add_rule(
+                "ip6tables",
+                None,
+                "FORWARD",
+                &["-o", &tun_name, "-j", "ACCEPT"],
+            )?;
+            self.try_add_rule(
+                "ip6tables",
+                Some("mangle"),
+                "FORWARD",
+                &[
+                    "-i",
+                    &tun_name,
+                    "-p",
+                    "tcp",
+                    "--tcp-flags",
+                    "SYN,RST",
+                    "SYN",
+                    "-j",
+                    "TCPMSS",
+                    "--clamp-mss-to-pmtu",
+                ],
+            );
+            self.try_add_rule(
+                "ip6tables",
+                Some("mangle"),
+                "FORWARD",
+                &[
+                    "-o",
+                    &tun_name,
+                    "-p",
+                    "tcp",
+                    "--tcp-flags",
+                    "SYN,RST",
+                    "SYN",
+                    "-j",
+                    "TCPMSS",
+                    "--clamp-mss-to-pmtu",
+                ],
+            );
         }
 
         Ok(())
@@ -127,6 +216,18 @@ impl FirewallManager {
             spec: spec.iter().map(|s| s.to_string()).collect(),
         });
         Ok(())
+    }
+
+    fn try_add_rule(
+        &mut self,
+        binary: &'static str,
+        table: Option<&str>,
+        chain: &str,
+        spec: &[&str],
+    ) {
+        if let Err(error) = self.add_rule(binary, table, chain, spec) {
+            warn!(binary, ?table, chain, ?spec, %error, "optional firewall rule unavailable");
+        }
     }
 }
 

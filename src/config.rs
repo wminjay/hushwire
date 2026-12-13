@@ -334,10 +334,11 @@ impl Config {
         }
 
         let has_ipv6 = self.interface.address_v6.is_some()
-            || self
-                .peer
-                .iter()
-                .any(|peer| peer.allowed_ips.iter().any(|net| matches!(net, IpNet::V6(_))));
+            || self.peer.iter().any(|peer| {
+                peer.allowed_ips
+                    .iter()
+                    .any(|net| matches!(net, IpNet::V6(_)))
+            });
         if has_ipv6 && self.interface.mtu < 1280 {
             return Err(ConfigError::Ipv6MtuTooSmall(self.interface.mtu));
         }

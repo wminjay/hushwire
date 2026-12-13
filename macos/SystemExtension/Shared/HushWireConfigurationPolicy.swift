@@ -303,6 +303,10 @@ struct HushWireConfigurationPlan: Equatable {
   }
 
   /// Routes rendered into `NEIPv6Settings` when dual-stack tunneling is active.
+  ///
+  /// Express `::/0` as the pair of `/1` routes (`::/1` and `8000::/1`), matching
+  /// IPv4's `/1` strategy so tunnel default routes strictly win over physical
+  /// SLAAC `::/0` routes by longest-prefix match without `enforceRoutes = true`.
   var packetTunnelIPv6IncludedRoutes: [HushWireIPv6RouteSpec] {
     ipv6IncludedRoutes.flatMap { route in
       guard route.prefixLength == 0 else {
