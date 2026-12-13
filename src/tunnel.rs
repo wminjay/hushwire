@@ -112,7 +112,7 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
     let engine_for_keepalive = engine.clone();
     let engine_for_stats = engine.clone();
 
-    let tun_to_transport = thread::spawn(move || {
+    let tun_to_transport: thread::JoinHandle<()> = thread::spawn(move || {
         let mut packet = vec![0_u8; MAX_PACKET_SIZE];
         loop {
             let size = match tun_reader.read(&mut packet) {
@@ -177,7 +177,7 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
         }
     });
 
-    let transport_to_tun = thread::spawn(move || {
+    let transport_to_tun: thread::JoinHandle<()> = thread::spawn(move || {
         let mut packet = vec![0_u8; MAX_PACKET_SIZE];
         let mut tun_frame = vec![0_u8; MAX_PACKET_SIZE + PACKET_INFO_SIZE];
         loop {
@@ -253,7 +253,7 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
         }
     });
 
-    let keepalive = thread::spawn(move || loop {
+    let keepalive: thread::JoinHandle<()> = thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
         let tick = engine_scheduler.tick(&engine_for_keepalive, Instant::now(), |peer, silence| {
             match keepalive_transport.rebind_to_ephemeral() {
@@ -319,7 +319,7 @@ pub fn run(config: Config, exit_node: bool) -> anyhow::Result<()> {
         }
     });
 
-    let stats = thread::spawn(move || loop {
+    let stats: thread::JoinHandle<()> = thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(30));
         let snapshot = engine_for_stats.peer_stats();
         if snapshot.is_empty() {
